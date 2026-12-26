@@ -1,0 +1,161 @@
+INDICA AÍ - VERSÃO 1.2
+Passo a passo para colocar no ar
+
+SEU SITE JÁ ESTÁ NO AR? Faça só isto, nesta ordem:
+  1. Extraia o zip no notebook (botão direito, "Extrair tudo").
+  2. SUPABASE: abra o "SQL Editor", clique em nova consulta, cole o
+     supabase.sql novo inteiro e clique em "Run". Se pedir confirmação,
+     confirme. Tem que aparecer "Success". Contas, publicações e convites
+     continuam todos lá.
+  3. GITHUB: no repositório, clique em "Add file" > "Upload files", arraste
+     TODOS os arquivos da pasta por cima e clique em "Commit changes".
+  4. CLOUDFLARE: não precisa mexer. Ele publica sozinho em cerca de 1 minuto.
+  5. Atualize o site. No rodapé tem que aparecer "Versão 1.2".
+  6. Abra o Painel, aba "Robô", e toque em "Publicar agora" para testar.
+  Não faça o passo 3 antes do 2, senão o site mostra erro até rodar o SQL.
+
+PRIMEIRA VEZ? Siga as partes 1 a 5, nesta ordem.
+Primeiro extraia o zip no notebook (botão direito, "Extrair tudo").
+
+ATENÇÃO: nunca escreva suas chaves dentro dos arquivos nem no GitHub.
+Elas ficam somente no Cloudflare (parte 3).
+
+
+PARTE 1 - SUPABASE (banco de dados)
+-----------------------------------
+1. Entre em supabase.com e clique em "New project".
+2. Dê um nome (exemplo: indica-ai), crie uma senha para o banco e guarde.
+   Em região, escolha São Paulo. Deixe a opção "Data API" ligada.
+3. Espere o projeto ficar pronto (uns 2 minutos).
+4. No menu da esquerda, abra "SQL Editor".
+5. Abra o arquivo supabase.sql no Bloco de Notas, copie TUDO, cole no
+   SQL Editor e clique em "Run". Se aparecer um aviso pedindo confirmação,
+   confirme. No fim deve aparecer "Success".
+6. Copie duas coisas e deixe separadas:
+   a) Project URL: em "Integrations" > "Data API" (também aparece no botão
+      "Connect"). Parece com https://abcdefgh.supabase.co
+   b) Chave secreta: em "Settings" > "API Keys", copie a "Secret key", que
+      começa com sb_secret_. Se não existir nenhuma, crie ali mesmo.
+      NÃO use a "publishable", ela não funciona neste app.
+
+
+PARTE 2 - GITHUB (arquivos)
+---------------------------
+1. Entre em github.com, clique no "+" no alto e em "New repository".
+2. Nome: indica-ai. Marque "Private". Clique em "Create repository".
+3. Na página que abrir, clique em "uploading an existing file".
+4. Abra a pasta extraída, selecione todos os arquivos (Ctrl + A) e arraste
+   para a página. Arraste os ARQUIVOS, não a pasta.
+5. Clique em "Commit changes".
+6. Confira se index.html e _worker.js aparecem logo na primeira tela do
+   repositório, fora de qualquer pasta.
+
+
+PARTE 3 - CLOUDFLARE PAGES (site no ar)
+---------------------------------------
+1. Entre em dash.cloudflare.com e abra "Workers & Pages".
+2. Clique em "Create application".
+3. IMPORTANTE: no pé da página, clique no link do Pages ("Get started" ou
+   "Continue to Pages"). Se for pela tela principal, ele cria um Worker, que
+   é outra coisa.
+4. Clique em "Import an existing Git repository", conecte o GitHub, autorize
+   e escolha o repositório indica-ai. Clique em "Begin setup".
+5. Preencha:
+   Framework preset ......... None
+   Build command ............ deixe vazio
+   Build output directory ... /
+6. Abra "Environment variables" e crie as três, com o nome exatamente assim:
+   SUPABASE_URL ........ a Project URL da parte 1
+   SUPABASE_API_KEY .... a chave secreta da parte 1 (sb_secret_...)
+   TMDB_API_KEY ........ a sua chave do TMDB (a curta ou o token longo)
+7. Clique em "Save and Deploy" e espere terminar.
+8. Abra o endereço que aparece, parecido com https://indica-ai.pages.dev
+   É esse link que você manda para os clientes.
+
+Se mudar uma variável depois: "Settings" do projeto > variáveis, salve, e em
+"Deployments" clique em "Retry deployment". Sem isso a mudança não vale.
+
+
+PARTE 4 - VIRAR ADMINISTRADOR
+-----------------------------
+Faça isto assim que o site abrir, antes de mandar o link para alguém.
+1. Abra o site. Vai aparecer "Primeiro acesso".
+2. Crie a sua conta com um PIN de 6 números. A primeira conta do site vira a
+   do administrador sozinha e não precisa de convite.
+3. No alto da tela aparece o botão "Painel". Só você vê esse botão.
+
+Para entrar depois, use o mesmo site, com o seu nome e o seu PIN.
+
+Só se você criou sua conta na versão 1.0: rode esta linha no SQL Editor do
+Supabase, com o seu nome em letras minúsculas e sem acento, e atualize o site:
+
+   update usuarios set admin = true where nome_chave = 'seu nome';
+
+
+PARTE 5 - USAR O PAINEL
+-----------------------
+CONVITES     Escreva para quem é, escolha quantas pessoas podem usar e toque em
+             "Gerar convite". Depois toque em "Enviar no WhatsApp" e escolha o
+             cliente. Ele recebe um link que já abre com o código preenchido, e
+             só escolhe nome e PIN. A lista mostra quem entrou com cada código.
+ROBÔ         Liga, desliga e publica na hora (veja abaixo).
+PESSOAS      Todas as contas. Dá para buscar, trocar o PIN de quem esqueceu e
+             remover quem não é mais cliente.
+INDICAÇÕES   Tudo o que está no ar. A lixeira apaga na hora.
+COMENTÁRIOS  Todos os comentários juntos. A lixeira apaga na hora.
+
+
+O ROBÔ
+------
+Todo dia, na primeira visita depois das 6 h da manhã, ele indica 1 filme famoso,
+1 filme pouco conhecido, 1 série famosa e 1 série pouco conhecida. Todos com nota
+7 ou mais e sinopse em português, sem repetir por 6 meses. As indicações dele
+também somem em 2 dias. Se ninguém abrir o site no dia, ele não publica.
+
+
+APP NO CELULAR
+--------------
+O cliente pode deixar o Indica Aí com ícone na tela do celular: no Chrome, toque
+nos três pontinhos e em "Adicionar à tela inicial". No iPhone, use o botão de
+compartilhar do Safari e "Adicionar à Tela de Início".
+
+
+O BOTÃO DO SEU WHATSAPP
+-----------------------
+Aparece na tela de entrada ("Pedir convite" e "Esqueci meu PIN") e no alto do
+feed dos clientes. O site não mostra o número, só o botão. Quem toca abre a
+conversa com você. Para trocar o número, mude WHATSAPP no começo do _worker.js.
+
+
+COMO O APP ECONOMIZA O TMDB
+---------------------------
+O feed lê tudo do Supabase, inclusive o código do trailer, e não consulta o TMDB.
+A busca e o gerador guardam cada resposta no Supabase por 2 dias (os títulos "em
+alta", por 12 horas). Se outra pessoa fizer a mesma busca, a resposta sai do
+Supabase. O robô gasta de 8 a 12 consultas por dia.
+
+
+COMO FUNCIONA O PRAZO DE 2 DIAS
+-------------------------------
+Cada indicação some 2 dias depois de publicada, com as curtidas e os
+comentários dela. Cada comentário também some 2 dias depois de escrito.
+As contas não são apagadas. Não precisa fazer nada, é automático.
+
+
+SE ALGO DER ERRADO
+------------------
+"Falta configurar no Cloudflare"    Falta uma variável, ou o nome está errado.
+                                    Corrija e faça "Retry deployment".
+"O banco não foi criado..."         Rode o supabase.sql de novo (parte 1).
+"É a chave pública"                 Você usou a publishable. Use a secret.
+"A chave do TMDB está errada"       Copie a chave do TMDB outra vez.
+Página não encontrada ou sem dados  Os arquivos ficaram dentro de uma pasta no
+                                    GitHub, ou foi criado Worker e não Pages.
+
+
+PARA ATUALIZAR DEPOIS
+---------------------
+No GitHub: "Add file" > "Upload files", arraste os arquivos novos e confirme.
+O Cloudflare publica sozinho em cerca de 1 minuto.
+
+Para trocar o nome do app: mude NOME_DO_APP no app.js e o title do index.html.

@@ -66,7 +66,7 @@ async function api(request, env, url, ctx) {
   const token = lerCookie(request, 'sessao');
   const eu = await usuarioDaSessao(env, token);
   if (rota === 'GET eu') {
-    const primeiroAcesso = !eu && !(await db(env, 'usuarios?select=id&limit=1')).length;
+    const primeiroAcesso = !eu && !(await temConta(env));
     return json({ usuario: eu, primeiro_acesso: primeiroAcesso });
   }
   if (rota === 'POST sair') {
@@ -80,14 +80,20 @@ async function api(request, env, url, ctx) {
     case 'GET buscar': return buscar(env, url.searchParams.get('q'));
     case 'GET gerar': return gerar(env, url.searchParams);
     case 'GET feed':
-      // Limpeza em segundo plano, sem atrasar o feed.
-      if (!url.searchParams.get('antes')) ctx.waitUntil(apagarAntigos(env).catch(console.error));
+      manutencao(env, ctx);
       return feed(env, eu, url.searchParams);
+    case 'GET novidades': return novidades(env, eu, url.searchParams.get('desde'));
+    case 'POST avisos': return verAvisos(env, eu);
+    case 'POST meu-pin': return trocarMeuPin(env, eu, token, corpo);
+    case 'GET robo': return situacaoDoRobo(env, eu);
+    case 'POST robo': return comandarRobo(env, eu, corpo);
+    case 'GET indicacoes/:id': return umaIndicacao(env, eu, id);
     case 'POST indicacoes': return indicar(env, eu, corpo);
     case 'DELETE indicacoes/:id': return apagar(env, eu, 'indicacoes', id);
     case 'POST indicacoes/:id/curtir': return curtir(env, eu, id, corpo.curtir !== false);
-    case 'GET indicacoes/:id/comentarios': return listarComentarios(env, id);
-    case 'POST indicacoes/:id/comentarios': return comentar(env, eu, id, corpo.texto);
+    case 'GET indicacoes/:id/comentarios': return listarComentarios(env, eu, id);
+    case 'POST indicacoes/:id/comentarios': return comentar(env, eu, id, corpo);
+    case 'POST comentarios/:id/curtir': return curtirComentario(env, eu, id, corpo.curtir !== false);
     case 'GET comentarios': return comentariosRecentes(env, eu, url.searchParams.get('antes'));
     case 'DELETE comentarios/:id': return apagar(env, eu, 'comentarios', id);
     case 'GET usuarios/:id': return perfil(env, id);
@@ -104,10 +110,14 @@ async function api(request, env, url, ctx) {
 
 /* ---------- Contas ---------- */
 
+async function temConta(env) {
+  return (await db(env, 'usuarios?robo=is.false&select=id&limit=1')).length > 0;
+}
+
 async function cadastrar(env, corpo) {
   const nome = validarNome(corpo.nome);
   const pin = validarPinNovo(corpo.pin);
-  if (pin.length < 6 && !(await db(env, 'usuarios?select=id&limit=1')).length) {
+  if (pin.length < 6 && !(await temConta(env))) {
     throw new Erro(400, 'Esta é a conta do administrador. Use um PIN de 6 números, para ficar mais seguro.');
   }
   const sal = aleatorio(16);
@@ -131,7 +141,7 @@ async function entrar(env, corpo) {
   const incorreto = new Erro(401, 'Nome ou PIN incorreto.');
   if (!chave || !/^\d{4,6}$/.test(pin)) throw incorreto;
 
-  const [u] = await db(env, `usuarios?nome_chave=eq.${encodeURIComponent(chave)}&select=id,nome,admin,pin_hash,pin_sal`);
+  const [u] = await db(env, `usuarios?nome_chave=eq.${encodeURIComponent(chave)}&robo=is.false&select=id,nome,admin,pin_hash,pin_sal`);
   if (!u) throw incorreto;
   const permitido = await db(env, 'rpc/registrar_tentativa', 'POST', { p_id: u.id });
   if (permitido !== true) {
@@ -162,7 +172,7 @@ async function usuarioDaSessao(env, token) {
 }
 
 async function perfil(env, id) {
-  const [u] = await db(env, `usuarios?id=eq.${id}&select=id,nome,criado_em`);
+  const [u] = await db(env, `usuarios?id=eq.${id}&select=id,nome,criado_em,robo`);
   if (!u) throw new Erro(404, 'Essa conta não existe mais.');
   return json({ usuario: u });
 }
@@ -171,7 +181,7 @@ async function redefinirPin(env, eu, id, pinNovo) {
   soAdmin(eu);
   const pin = validarPinNovo(pinNovo);
   const sal = aleatorio(16);
-  const [u] = await db(env, `usuarios?id=eq.${id}&select=id`, 'PATCH', {
+  const [u] = await db(env, `usuarios?id=eq.${id}&robo=is.false&select=id`, 'PATCH', {
     pin_sal: sal, pin_hash: await hashDoPin(pin, sal), tentativas: 0, bloqueado_ate: null,
   }, 'return=representation');
   if (!u) throw new Erro(404, 'Essa conta não existe mais.');
@@ -179,10 +189,26 @@ async function redefinirPin(env, eu, id, pinNovo) {
   return json({ ok: true });
 }
 
+// A própria pessoa troca o PIN, informando o atual. Os outros aparelhos saem da conta.
+async function trocarMeuPin(env, eu, token, corpo) {
+  const novo = validarPinNovo(corpo.novo);
+  if (eu.admin && novo.length < 6) throw new Erro(400, 'A conta do administrador precisa de um PIN de 6 números.');
+  const [u] = await db(env, `usuarios?id=eq.${eu.id}&select=pin_hash,pin_sal`);
+  if ((await db(env, 'rpc/registrar_tentativa', 'POST', { p_id: eu.id })) !== true) {
+    throw new Erro(429, 'Muitas tentativas erradas. Espere 15 minutos e tente de novo.');
+  }
+  if ((await hashDoPin(String(corpo.atual || ''), u.pin_sal)) !== u.pin_hash) throw new Erro(400, 'O PIN atual está errado.');
+  const sal = aleatorio(16);
+  await db(env, `usuarios?id=eq.${eu.id}`, 'PATCH',
+    { pin_sal: sal, pin_hash: await hashDoPin(novo, sal), tentativas: 0, bloqueado_ate: null });
+  await db(env, `sessoes?usuario_id=eq.${eu.id}&token_hash=neq.${await sha256(token)}`, 'DELETE');
+  return json({ ok: true });
+}
+
 async function listarPessoas(env, eu, q) {
   soAdmin(eu);
   const busca = chaveDoNome(String(q || '')).replace(/[^\p{L}\p{N} ]/gu, '').slice(0, 24);
-  const itens = await db(env, 'usuarios?order=id.desc&limit=200&select=id,nome,admin,criado_em,convite:convites(nota)' +
+  const itens = await db(env, 'usuarios?robo=is.false&order=id.desc&limit=200&select=id,nome,admin,criado_em,convite:convites(nota)' +
     (busca ? `&nome_chave=ilike.*${encodeURIComponent(busca)}*` : ''));
   return json({ itens });
 }
@@ -190,7 +216,7 @@ async function listarPessoas(env, eu, q) {
 async function removerConta(env, eu, id) {
   soAdmin(eu);
   // Contas de administrador não podem ser removidas pelo app.
-  const [u] = await db(env, `usuarios?id=eq.${id}&admin=is.false&select=id`, 'DELETE', undefined, 'return=representation');
+  const [u] = await db(env, `usuarios?id=eq.${id}&admin=is.false&robo=is.false&select=id`, 'DELETE', undefined, 'return=representation');
   if (!u) throw new Erro(404, 'Não foi possível remover essa conta.');
   return json({ ok: true });
 }
@@ -245,15 +271,58 @@ async function feed(env, eu, filtros) {
   if (filtros.get('usuario')) consulta += `&usuario_id=eq.${numero(filtros.get('usuario'))}`;
   if (filtros.get('antes')) consulta += `&id=lt.${numero(filtros.get('antes'))}`;
 
-  const linhas = await db(env, consulta);
+  const [linhas, avisos] = await Promise.all([
+    db(env, consulta),
+    filtros.get('antes') ? null : db(env, 'rpc/contar_avisos', 'POST', { p_id: eu.id }),
+  ]);
   const itens = linhas.slice(0, POR_PAGINA);
+  await marcarCurtidas(env, eu, itens);
+  return json({ itens, tem_mais: linhas.length > POR_PAGINA, avisos });
+}
+
+async function marcarCurtidas(env, eu, itens) {
   if (itens.length) {
     const minhas = await db(env, `curtidas?usuario_id=eq.${eu.id}` +
       `&indicacao_id=in.(${itens.map((i) => i.id).join(',')})&select=indicacao_id`);
     const curtidas = new Set(minhas.map((c) => c.indicacao_id));
     for (const i of itens) i.curti = curtidas.has(i.id);
   }
-  return json({ itens, tem_mais: linhas.length > POR_PAGINA });
+}
+
+async function umaIndicacao(env, eu, id) {
+  const itens = await db(env, `feed?id=eq.${id}`);
+  if (!itens.length) throw new Erro(404, 'Essa indicação já saiu do ar.');
+  await marcarCurtidas(env, eu, itens);
+  return json({ item: itens[0] });
+}
+
+// Consulta leve que o app faz de tempos em tempos: tem indicação nova? tem aviso novo?
+async function novidades(env, eu, desde) {
+  const [novas, avisos] = await Promise.all([
+    db(env, `feed?id=gt.${numero(desde || 0)}&usuario_id=neq.${eu.id}&select=id&limit=20`),
+    db(env, 'rpc/contar_avisos', 'POST', { p_id: eu.id }),
+  ]);
+  return json({ novas: novas.length, avisos });
+}
+
+async function verAvisos(env, eu) {
+  const [u] = await db(env, `usuarios?id=eq.${eu.id}&select=avisos_vistos_em`);
+  const itens = await db(env, 'rpc/avisos', 'POST', { p_id: eu.id });
+  for (const a of itens) a.novo = new Date(a.criado_em) > new Date(u.avisos_vistos_em);
+  // Marca até o aviso mais recente que foi mostrado, para não perder um que chegue agora.
+  if (itens.length) await db(env, `usuarios?id=eq.${eu.id}`, 'PATCH', { avisos_vistos_em: itens[0].criado_em });
+  return json({ itens });
+}
+
+// Limpeza e robô, em segundo plano e no máximo a cada 10 minutos.
+let ultimaManutencao = 0;
+function manutencao(env, ctx) {
+  if (Date.now() - ultimaManutencao < 10 * 60e3) return;
+  ultimaManutencao = Date.now();
+  ctx.waitUntil((async () => {
+    await apagarAntigos(env);
+    await rodarRobo(env);
+  })().catch(console.error));
 }
 
 async function indicar(env, eu, corpo) {
@@ -263,13 +332,12 @@ async function indicar(env, eu, corpo) {
   if (texto.length > 500) throw new Erro(400, 'O texto pode ter no máximo 500 letras.');
 
   // Os dados vêm direto do TMDB, então ninguém consegue publicar capa ou título falso.
-  const d = await tmdb(env, `${corpo.tipo === 'filme' ? 'movie' : 'tv'}/${tmdbId}`);
+  const d = await tmdb(env, ...detalhes(corpo.tipo, tmdbId));
   await apagarAntigos(env); // libera o título se a indicação anterior já venceu
   let criada;
   try {
     [criada] = await db(env, 'indicacoes?select=id', 'POST', {
-      ...resumo(d, corpo.tipo),
-      generos: (d.genres || []).slice(0, 2).map((g) => g.name).join(', ') || null,
+      ...ficha(d, corpo.tipo),
       usuario_id: eu.id,
       texto,
     }, 'return=representation');
@@ -293,10 +361,27 @@ async function curtir(env, eu, id, quer) {
   return json({ curti: quer, total: i.total_curtidas });
 }
 
-async function listarComentarios(env, id) {
-  const itens = await db(env, `comentarios?indicacao_id=eq.${id}&criado_em=gt.${limite()}&order=id.desc&limit=200` +
-    '&select=id,texto,criado_em,usuario:usuarios(id,nome)');
-  return json({ itens: itens.reverse() });
+async function listarComentarios(env, eu, id) {
+  const [linhas, minhas] = await Promise.all([
+    db(env, `conversas?indicacao_id=eq.${id}&order=id.desc&limit=300`),
+    db(env, `curtidas_comentarios?usuario_id=eq.${eu.id}&select=comentario_id,comentarios!inner(indicacao_id)` +
+      `&comentarios.indicacao_id=eq.${id}`),
+  ]);
+  const curtidos = new Set(minhas.map((c) => c.comentario_id));
+  return json({ itens: linhas.reverse().map((c) => ({ ...c, curti: curtidos.has(c.id) })) });
+}
+
+async function curtirComentario(env, eu, id, quer) {
+  const [ativo] = await db(env, `conversas?id=eq.${id}&select=id`);
+  if (!ativo) throw new Erro(404, 'Esse comentário já saiu do ar.');
+  if (quer) {
+    await db(env, 'curtidas_comentarios?on_conflict=comentario_id,usuario_id', 'POST',
+      { comentario_id: id, usuario_id: eu.id }, 'resolution=ignore-duplicates');
+  } else {
+    await db(env, `curtidas_comentarios?comentario_id=eq.${id}&usuario_id=eq.${eu.id}`, 'DELETE');
+  }
+  const [c] = await db(env, `conversas?id=eq.${id}&select=total_curtidas`);
+  return json({ curti: quer, total: c ? c.total_curtidas : 0 });
 }
 
 // Todos os comentários no ar, para o painel do administrador.
@@ -308,15 +393,23 @@ async function comentariosRecentes(env, eu, antes) {
   return json({ itens: itens.slice(0, 30), tem_mais: itens.length > 30 });
 }
 
-async function comentar(env, eu, id, valor) {
-  const texto = String(valor || '').trim();
+async function comentar(env, eu, id, corpo) {
+  const texto = String(corpo.texto || '').trim();
   if (!texto) throw new Erro(400, 'Escreva alguma coisa antes de enviar.');
   if (texto.length > 500) throw new Erro(400, 'O comentário pode ter no máximo 500 letras.');
   const [ativa] = await db(env, `feed?id=eq.${id}&select=id`);
   if (!ativa) throw new Erro(404, 'Essa indicação já saiu do ar.');
-  const [c] = await comIndicacao(db(env, 'comentarios?select=id,texto,criado_em', 'POST',
-    { indicacao_id: id, usuario_id: eu.id, texto }, 'return=representation'));
-  return json({ item: { ...c, usuario: { id: eu.id, nome: eu.nome } } }, 201);
+
+  const novo = { indicacao_id: id, usuario_id: eu.id, texto };
+  if (corpo.resposta_a) {
+    const [alvo] = await db(env, `conversas?id=eq.${numero(corpo.resposta_a)}&indicacao_id=eq.${id}&select=id,resposta_a,usuario_id`);
+    if (!alvo) throw new Erro(404, 'O comentário que você ia responder já saiu do ar.');
+    novo.resposta_a = alvo.resposta_a || alvo.id; // as respostas ficam todas no mesmo nível
+    novo.resposta_para = alvo.usuario_id;
+  }
+  const [c] = await comIndicacao(db(env, 'comentarios?select=id,indicacao_id,resposta_a,texto,criado_em,usuario_id', 'POST',
+    novo, 'return=representation'));
+  return json({ item: { ...c, usuario_nome: eu.nome, total_curtidas: 0, curti: false } }, 201);
 }
 
 async function apagar(env, eu, tabela, id) {
@@ -343,7 +436,132 @@ async function comIndicacao(promessa) {
   }
 }
 
+/* ---------- Robô ---------- */
+
+const FUSO = -3; // horário de Belém e Brasília
+const HORA_DO_ROBO = 6; // publica na primeira visita depois dessa hora
+
+// Uma de cada por dia. Todas com nota 7 ou mais.
+const RECEITAS = [
+  { tipo: 'filme', votos: [3000, null], paginas: 20, textos: [
+    'Um dos queridinhos do público. Se ainda não viu, a hora é essa.',
+    'Quase todo mundo gosta desse. Vale até para rever.',
+    'Sucesso garantido para hoje. Quem já assistiu?'] },
+  { tipo: 'filme', votos: [80, 500], paginas: 30, textos: [
+    'Pouca gente conhece, mas quem viu deu nota alta.',
+    'Achado do dia: passou batido por muita gente e é bem avaliado.',
+    'Para sair do óbvio: um filme pouco falado e bem avaliado.'] },
+  { tipo: 'serie', votos: [800, null], paginas: 8, textos: [
+    'Uma das séries mais bem avaliadas. Já maratonou?',
+    'Série famosa e com nota alta. Boa para começar hoje.',
+    'Muita gente recomenda essa. Você também?'] },
+  { tipo: 'serie', votos: [40, 200], paginas: 25, textos: [
+    'Série pouco conhecida e muito bem avaliada. Dê uma chance.',
+    'Essa quase ninguém comenta, mas quem viu gostou.',
+    'Descoberta do dia: uma série fora do radar com nota alta.'] },
+];
+
+async function rodarRobo(env, forcar = false) {
+  const agora = new Date(Date.now() + FUSO * 36e5);
+  if (!forcar && agora.getUTCHours() < HORA_DO_ROBO) return 0;
+  const dia = agora.toISOString().slice(0, 10);
+  const robo = await db(env, 'rpc/reservar_robo', 'POST', { p_dia: dia, p_forcar: forcar });
+  if (!robo) return 0;
+
+  const [historico, noAr] = await Promise.all([
+    db(env, 'robo_historico?select=tipo,tmdb_id&order=dia.desc&limit=1000'),
+    db(env, 'feed?select=tipo,tmdb_id&limit=1000'),
+  ]);
+  const usados = new Set([...historico, ...noAr].map((i) => `${i.tipo}${i.tmdb_id}`));
+
+  const escolhas = await Promise.all(RECEITAS.map((receita) =>
+    escolherTitulo(env, receita, usados).catch((e) => { console.error(e); return null; })));
+  const novas = escolhas.filter(Boolean).map((e) => ({ ...e, usuario_id: robo }));
+  if (!novas.length) return 0; // tenta de novo mais tarde
+
+  await db(env, 'indicacoes?on_conflict=usuario_id,tipo,tmdb_id', 'POST', novas, 'resolution=ignore-duplicates');
+  await db(env, 'robo_historico?on_conflict=tipo,tmdb_id', 'POST',
+    novas.map((n) => ({ tipo: n.tipo, tmdb_id: n.tmdb_id, dia })), 'resolution=merge-duplicates');
+  await db(env, 'robo?id=eq.1', 'PATCH', { ultimo_dia: dia, tentar_apos: null });
+  return novas.length;
+}
+
+async function escolherTitulo(env, receita, usados) {
+  const serie = receita.tipo === 'serie';
+  const p = {
+    sort_by: 'popularity.desc',
+    include_adult: 'false',
+    'vote_average.gte': '7',
+    'vote_count.gte': String(receita.votos[0]),
+    [serie ? 'first_air_date.lte' : 'primary_release_date.lte']: new Date().toISOString().slice(0, 10),
+    // Sem jornal, reality e programa de entrevista; sem documentário e show de música.
+    without_genres: serie ? '10763,10764,10767' : '99,10402',
+  };
+  if (receita.votos[1]) p['vote_count.lte'] = String(receita.votos[1]);
+
+  const caminho = `discover/${serie ? 'tv' : 'movie'}`;
+  const servem = (d) => (d.results || []).filter((r) => r.poster_path && r.overview && !usados.has(`${receita.tipo}${r.id}`));
+  let d = await consultarTmdb(env, caminho, { ...p, page: String(1 + sorteio(receita.paginas)) });
+  let lista = servem(d);
+  if (!lista.length) {
+    const paginas = Math.min(d.total_pages || 1, receita.paginas);
+    d = await consultarTmdb(env, caminho, { ...p, page: String(1 + sorteio(paginas)) });
+    lista = servem(d);
+  }
+  if (!lista.length) return null;
+  const escolhido = lista[sorteio(lista.length)];
+  usados.add(`${receita.tipo}${escolhido.id}`);
+  const completo = enxugar(await consultarTmdb(env, ...detalhes(receita.tipo, escolhido.id)));
+  return { ...ficha(completo, receita.tipo), texto: receita.textos[sorteio(receita.textos.length)] };
+}
+
+async function situacaoDoRobo(env, eu) {
+  soAdmin(eu);
+  const [r] = await db(env, 'robo?id=eq.1&select=ligado,ultimo_dia');
+  return json(r);
+}
+
+async function comandarRobo(env, eu, corpo) {
+  soAdmin(eu);
+  let publicadas = 0;
+  if (typeof corpo.ligado === 'boolean') {
+    await db(env, 'robo?id=eq.1', 'PATCH', { ligado: corpo.ligado, tentar_apos: null });
+  } else if (corpo.publicar === true) {
+    publicadas = await rodarRobo(env, true);
+    if (!publicadas) throw new Erro(502, 'O robô não conseguiu escolher os títulos agora. Tente de novo em instantes.');
+  }
+  const [r] = await db(env, 'robo?id=eq.1&select=ligado,ultimo_dia');
+  return json({ ...r, publicadas });
+}
+
 /* ---------- TMDB ---------- */
+
+// Pede os dados e os trailers em uma consulta só.
+function detalhes(tipo, id) {
+  return [`${tipo === 'filme' ? 'movie' : 'tv'}/${id}`,
+    { append_to_response: 'videos', include_video_language: 'pt,en,es,fr,ja,ko,tr' }];
+}
+
+// O que é gravado na indicação.
+function ficha(d, tipo) {
+  return {
+    ...resumo(d, tipo),
+    generos: (d.genres || []).slice(0, 2).map((g) => g.name).join(', ') || null,
+    fundo: d.backdrop_path || null,
+    trailer: d.trailer || null,
+  };
+}
+
+// Prefere trailer em português, depois em inglês. Só vale vídeo do YouTube.
+function escolherTrailer(videos) {
+  const pontos = (v) => (v.iso_639_1 === 'pt' ? 20 : v.iso_639_1 === 'en' ? 10 : 0) +
+    (v.iso_3166_1 === 'BR' ? 4 : 0) + (v.type === 'Trailer' ? 3 : 0) + (v.official ? 1 : 0);
+  const [melhor] = videos
+    .filter((v) => v.site === 'YouTube' && /^(Trailer|Teaser)$/.test(v.type) && /^[\w-]{6,20}$/.test(v.key))
+    .sort((a, b) => pontos(b) - pontos(a));
+  return melhor ? melhor.key : null;
+}
+
 
 async function buscar(env, q) {
   const termo = String(q || '').trim().replace(/\s+/g, ' ').toLowerCase().slice(0, 100);
@@ -444,7 +662,7 @@ function enxugar(d) {
   const um = (r) => Object.fromEntries(campos.filter((c) => r[c] != null).map((c) => [c, r[c]]));
   return d.results
     ? { total_pages: d.total_pages, results: d.results.filter((r) => r.media_type !== 'person').map(um) }
-    : um(d);
+    : { ...um(d), backdrop_path: d.backdrop_path, trailer: escolherTrailer((d.videos && d.videos.results) || []) };
 }
 
 async function consultarTmdb(env, caminho, parametros) {

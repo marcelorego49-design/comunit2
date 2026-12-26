@@ -1,21 +1,25 @@
-// Para trocar o nome do app, mude aqui (e no <title> do index.html).
+// Para trocar o nome do app, mude aqui (e no <title> do index.html e no manifest.json).
 const NOME_DO_APP = 'Indica Aí';
 const FRASE = 'Filmes e séries indicados por quem assiste com você.';
-
-const app = document.getElementById('app');
-const janela = document.getElementById('janela');
-const aviso = document.getElementById('aviso');
-
-const VERSAO = '1.1';
+const VERSAO = '1.2';
 
 // O mesmo prazo está no supabase.sql e no _worker.js.
 const DIAS_NO_AR = 2;
 
+const app = document.getElementById('app');
+const janela = document.getElementById('janela');
+const foto = document.getElementById('foto');
+const aviso = document.getElementById('aviso');
+
 let eu = null;
 let filtro = '';
-let convite = '';          // código que veio no link do convite
+let convite = '';           // código que veio no link do convite
 let primeiroAcesso = false; // site novo: a primeira conta é a do administrador
-let versaoDaTela = 0; // evita que uma resposta atrasada escreva na tela errada
+let versaoDaTela = 0;       // evita que uma resposta atrasada escreva na tela errada
+let avisosNovos = 0;
+let ultimaIndicacao = 0;    // a mais nova que já apareceu no feed
+let inicio = null;          // tela inicial guardada, para voltar ao mesmo ponto
+history.scrollRestoration = 'manual';
 
 /* ---------- Ferramentas ---------- */
 
@@ -39,17 +43,19 @@ const DESENHOS = {
   conversa: 'M4 20l1.4-4.2A8 8 0 1 1 8.3 18.7z M8.5 12h.01M12 12h.01M15.5 12h.01',
   fechar: 'M6 6l12 12M18 6L6 18',
   dado: 'M5 4h14a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM8.5 8.5h.01M15.5 8.5h.01M12 12h.01M8.5 15.5h.01M15.5 15.5h.01',
+  casa: 'M4 11l8-7 8 7v9h-5v-6H9v6H4z',
+  mais: 'M12 5v14M5 12h14',
+  sino: 'M6 17V11a6 6 0 0 1 12 0v6l1.5 1.5h-15zM10 21h4',
+  pessoa: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4.5 20.5c.8-4 3.8-5.5 7.5-5.5s6.7 1.5 7.5 5.5',
+  ajustes: 'M4 7h9M17 7h3M4 17h3M11 17h9M15 5v4M9 15v4',
+  tocar: 'M8 5.5v13l10.5-6.5z',
+  robo: 'M6 9h12a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1zM12 9V5M12 5h.01M9.5 13h.01M14.5 13h.01M10 16h4M3 13v2M21 13v2',
 };
 function icone(nome) {
   const ns = 'http://www.w3.org/2000/svg';
   const svg = document.createElementNS(ns, 'svg');
-  svg.setAttribute('viewBox', '0 0 24 24');
-  svg.setAttribute('fill', 'none');
-  svg.setAttribute('stroke', 'currentColor');
-  svg.setAttribute('stroke-width', '2');
-  svg.setAttribute('stroke-linecap', 'round');
-  svg.setAttribute('stroke-linejoin', 'round');
-  svg.setAttribute('aria-hidden', 'true');
+  const atributos = { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': '2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' };
+  for (const [k, v] of Object.entries(atributos)) svg.setAttribute(k, v);
   const p = document.createElementNS(ns, 'path');
   p.setAttribute('d', DESENHOS[nome]);
   svg.append(p);
@@ -71,7 +77,8 @@ async function api(caminho, metodo = 'GET', corpo) {
   if (r.ok) return dados;
   if (r.status === 401 && eu) {
     eu = null;
-    if (janela.open) janela.close();
+    inicio = null;
+    fecharTudo();
     telaDeEntrada();
   }
   throw new Error(dados.erro || 'Algo deu errado. Tente de novo em instantes.');
@@ -81,13 +88,14 @@ let tempoDoAviso;
 function avisar(texto) {
   aviso.textContent = texto;
   // Dentro de uma janela aberta o aviso precisa ficar na frente dela.
-  (janela.open ? janela : document.body).append(aviso);
+  (abertas.at(-1) || document.body).append(aviso);
   requestAnimationFrame(() => aviso.classList.add('visivel'));
   clearTimeout(tempoDoAviso);
   tempoDoAviso = setTimeout(() => aviso.classList.remove('visivel'), 3500);
 }
 
-function avatar(nome, id, tamanho = '') {
+function avatar(nome, id, tamanho = '', robo = false) {
+  if (robo) return el('span', { class: `avatar robo ${tamanho}`, 'aria-hidden': 'true' }, icone('robo'));
   const cores = ['#b23a5a', '#2f6f8f', '#3d7a4a', '#7a4fa3', '#a85420', '#2c5fb3', '#8a5a2b', '#19756c'];
   const n = el('span', { class: `avatar ${tamanho}`, 'aria-hidden': 'true' }, [...nome][0]);
   n.style.background = cores[id % cores.length];
@@ -111,43 +119,76 @@ function saiEm(data) {
   return horas <= 24 ? `some em ${horas} h` : `some em ${Math.ceil(horas / 24)} dias`;
 }
 
-function capa(item, largura) {
-  const sem = () => el('div', { class: 'capa sem-capa' }, 'Sem capa');
-  if (!item.capa) return sem();
-  const img = el('img', {
-    class: 'capa', src: `https://image.tmdb.org/t/p/w${largura}${item.capa}`,
-    alt: `Capa de ${item.titulo}`, loading: 'lazy',
-  });
-  img.addEventListener('error', () => img.replaceWith(sem()), { once: true });
-  return img;
+/* ---------- Janelas ---------- */
+// Cada janela aberta entra no histórico, então o "voltar" do celular fecha a janela
+// em vez de sair do app.
+
+const abertas = [];
+let fechando = null; // promessa do fechamento em andamento, para um toque duplo não voltar duas vezes
+let aoVoltar = null;
+let ignorarVolta = 0;
+
+function abrirDialogo(d) {
+  if (d.open) return;
+  d.showModal();
+  abertas.push(d);
+  history.pushState({ janela: abertas.length }, '');
 }
 
-function dadosDoTitulo(item) {
-  return [
-    item.tipo === 'filme' ? 'Filme' : 'Série', item.ano, item.generos,
-    item.nota && `Nota ${Number(item.nota).toLocaleString('pt-BR', { minimumFractionDigits: 1 })}`,
-  ].filter(Boolean).join(' · ');
+function fecharDialogo() {
+  if (!abertas.length) return Promise.resolve();
+  fechando = fechando || new Promise((pronto) => {
+    aoVoltar = pronto;
+    history.back();
+  });
+  return fechando;
+}
+
+function fecharTudo() {
+  for (const d of abertas.splice(0)) d.close();
+}
+
+addEventListener('popstate', () => {
+  if (ignorarVolta) { ignorarVolta--; return; }
+  const d = abertas.pop();
+  if (d) d.close();
+  if (aoVoltar) { aoVoltar(); aoVoltar = null; fechando = null; }
+});
+
+for (const d of [janela, foto]) {
+  d.addEventListener('cancel', (e) => { e.preventDefault(); fecharDialogo(); });
+  d.addEventListener('click', (e) => { if (e.target === d) fecharDialogo(); });
+  d.addEventListener('close', () => {
+    if (d.open) return; // já abriu de novo com outro conteúdo
+    document.body.append(aviso);
+    d.replaceChildren();
+    // O navegador fechou por conta própria: tira a janela do histórico também.
+    const i = abertas.indexOf(d);
+    if (i >= 0) { abertas.splice(i, 1); ignorarVolta++; history.back(); }
+  });
+}
+
+function botaoFechar(classe = 'icone') {
+  return el('button', { class: classe, type: 'button', 'aria-label': 'Fechar', onclick: fecharDialogo }, icone('fechar'));
 }
 
 function abrirJanela(titulo, corpo, baixa = false) {
   janela.className = baixa ? 'baixa' : '';
   janela.replaceChildren(el('div', { class: 'janela' },
-    el('header', {},
-      el('h2', { id: 'janela-titulo' }, titulo),
-      el('button', { class: 'icone', type: 'button', 'aria-label': 'Fechar', onclick: () => janela.close() }, icone('fechar'))),
+    el('header', {}, el('h2', { id: 'janela-titulo' }, titulo), botaoFechar()),
     el('div', { class: 'corpo' }, corpo)));
-  if (!janela.open) janela.showModal();
+  abrirDialogo(janela);
 }
-janela.addEventListener('click', (e) => { if (e.target === janela) janela.close(); });
-janela.addEventListener('close', () => document.body.append(aviso));
 
+// A ação pode devolver uma função, que roda depois que a janela fecha.
 function confirmar(titulo, texto, botao, acao) {
   const erro = el('p', { class: 'erro', role: 'alert', hidden: true });
   const sim = el('button', { class: 'botao', type: 'button', onclick: async () => {
     sim.disabled = true;
     try {
-      await acao();
-      janela.close();
+      const depois = await acao();
+      await fecharDialogo();
+      if (depois) depois();
     } catch (e) {
       erro.textContent = e.message;
       erro.hidden = false;
@@ -157,11 +198,96 @@ function confirmar(titulo, texto, botao, acao) {
   abrirJanela(titulo, [
     el('p', {}, texto), erro,
     el('div', { class: 'botoes' },
-      el('button', { class: 'botao leve', type: 'button', onclick: () => janela.close() }, 'Cancelar'), sim),
+      el('button', { class: 'botao leve', type: 'button', onclick: fecharDialogo }, 'Cancelar'), sim),
   ], true);
 }
 
-// O número não aparece no site. Quem abre a conversa é o servidor, em /whatsapp.
+/* ---------- Capa, ficha e trailer ---------- */
+
+function capa(item, largura) {
+  const sem = () => el('span', { class: 'capa sem-capa' }, 'Sem capa');
+  if (!item.capa) return sem();
+  const img = el('img', {
+    class: 'capa', src: `https://image.tmdb.org/t/p/w${largura}${item.capa}`,
+    alt: `Capa de ${item.titulo}`, loading: 'lazy',
+  });
+  img.addEventListener('error', () => img.replaceWith(sem()), { once: true });
+  return img;
+}
+
+function capaQueAmplia(item) {
+  if (!item.capa) return capa(item, 342);
+  const img = capa(item, 342);
+  return el('button', { class: 'ampliar', type: 'button', 'aria-label': `Ampliar capa de ${item.titulo}`, onclick: () => {
+    if (img.isConnected) ampliar(item, img);
+  } }, img);
+}
+
+function ampliar(item, miniatura) {
+  const grande = el('img', { src: miniatura.src, alt: `Capa de ${item.titulo}` });
+  // Mostra na hora a imagem que já está na tela e troca pela maior quando ela chegar.
+  const melhor = new Image();
+  melhor.onload = () => { grande.src = melhor.src; };
+  melhor.src = `https://image.tmdb.org/t/p/w780${item.capa}`;
+
+  foto.replaceChildren(botaoFechar('fechar-foto'), grande);
+  foto.setAttribute('aria-label', `Capa de ${item.titulo}`);
+  const de = miniatura.getBoundingClientRect();
+  abrirDialogo(foto);
+  const para = grande.getBoundingClientRect();
+  if (para.width && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    grande.animate([
+      { transform: `translate(${de.left + de.width / 2 - para.left - para.width / 2}px, ${de.top + de.height / 2 - para.top - para.height / 2}px) scale(${de.width / para.width})` },
+      { transform: 'none' },
+    ], { duration: 260, easing: 'cubic-bezier(.2, .8, .2, 1)' });
+  }
+}
+
+function ficha(item) {
+  return el('span', { class: 'ficha' },
+    item.nota && el('span', { class: 'nota' }, `★ ${Number(item.nota).toLocaleString('pt-BR', { minimumFractionDigits: 1 })}`),
+    el('span', {}, (item.tipo === 'filme' ? 'Filme' : 'Série') + (item.ano ? ` de ${item.ano}` : '')),
+    item.generos && el('span', {}, item.generos));
+}
+
+let pararTrailer = null; // só um trailer toca por vez
+
+function cena(item) {
+  const caixa = el('div', { class: 'cena' });
+  const fundo = item.fundo ? `https://image.tmdb.org/t/p/w780${item.fundo}`
+    : item.trailer ? `https://i.ytimg.com/vi/${item.trailer}/hqdefault.jpg` : null;
+  if (!fundo) return null;
+
+  function parado() {
+    const img = el('img', { src: fundo, alt: '', loading: 'lazy' });
+    img.addEventListener('error', () => img.remove(), { once: true });
+    caixa.replaceChildren(img);
+    caixa.classList.remove('tocando');
+    if (item.trailer) {
+      caixa.append(el('button', { class: 'ver-trailer', type: 'button', 'aria-label': `Ver trailer de ${item.titulo}`, onclick: tocar },
+        el('span', { class: 'bola' }, icone('tocar')), el('span', { class: 'rotulo' }, 'Ver trailer')));
+    }
+  }
+  function tocar() {
+    if (pararTrailer) pararTrailer();
+    pararTrailer = () => { parado(); pararTrailer = null; };
+    caixa.classList.add('tocando');
+    caixa.replaceChildren(el('iframe', {
+      src: `https://www.youtube-nocookie.com/embed/${item.trailer}?autoplay=1&playsinline=1&rel=0&hl=pt-BR`,
+      title: `Trailer de ${item.titulo}`, allow: 'autoplay; encrypted-media; fullscreen; picture-in-picture',
+      allowfullscreen: true, referrerpolicy: 'strict-origin-when-cross-origin',
+    }));
+    caixa.after(el('p', { class: 'pe-do-trailer' },
+      el('button', { type: 'button', onclick: () => pararTrailer && pararTrailer() }, 'Fechar trailer'),
+      el('a', { href: `https://www.youtube.com/watch?v=${item.trailer}`, target: '_blank', rel: 'noopener' }, 'Abrir no YouTube')));
+    const pe = caixa.nextSibling;
+    const parar = pararTrailer;
+    pararTrailer = () => { pe.remove(); parar(); };
+  }
+  parado();
+  return caixa;
+}
+
 function botaoWhatsApp(motivo, rotulo, classe = 'botao leve largo') {
   return el('a', { class: classe, href: `/whatsapp?m=${motivo}`, target: '_blank', rel: 'noopener' }, icone('conversa'), rotulo);
 }
@@ -229,26 +355,49 @@ function formatarCodigo(c) {
 
 /* ---------- Telas ---------- */
 
-function moldura(...conteudo) {
-  app.replaceChildren(
-    el('header', { class: 'topo' }, el('div', {},
-      el('button', { class: 'logo', type: 'button', onclick: irParaInicio }, NOME_DO_APP),
-      el('div', { class: 'topo-lado' },
-        !eu.admin && botaoWhatsApp('ajuda', 'WhatsApp', 'chamar'),
-        eu.admin && el('button', { class: 'chamar', type: 'button', onclick: () => { if (location.hash === '#/painel') navegar(); else location.hash = '#/painel'; } }, 'Painel'),
-        el('button', { type: 'button', 'aria-label': 'Meu perfil', onclick: () => irParaPessoa(eu.id) }, avatar(eu.nome, eu.id))))),
+function moldura(ativo, ...conteudo) {
+  const item = (nome, rotulo, desenho, acao, extra) => el('button', {
+    class: `item ${nome}`, type: 'button', 'aria-current': ativo === nome ? 'page' : null, onclick: acao,
+  }, el('span', { class: 'desenho' }, icone(desenho), extra), el('span', {}, rotulo));
+
+  const casca = el('div', { class: 'casca' },
+    el('div', { class: 'lado' },
+      el('header', { class: 'topo' },
+        el('button', { class: 'logo', type: 'button', onclick: irParaInicio }, el('span', { class: 'marca' }, icone('tocar')), NOME_DO_APP),
+        eu.admin
+          ? el('button', { class: 'chamar', type: 'button', onclick: () => irPara('#/painel') }, icone('ajustes'), 'Painel')
+          : botaoWhatsApp('ajuda', 'WhatsApp', 'chamar')),
+      el('nav', { class: 'menu', 'aria-label': 'Menu' },
+        item('inicio', 'Início', 'casa', irParaInicio),
+        item('ideias', 'Ideias', 'dado', abrirGerador),
+        item('indicar-ja', 'Indicar', 'mais', abrirBusca),
+        item('avisos', 'Avisos', 'sino', () => irPara('#/avisos'), el('span', { class: 'selo', hidden: true })),
+        item('meu-perfil', 'Perfil', 'pessoa', () => irPara(`#/pessoa/${eu.id}`)))),
     el('main', {}, conteudo,
       el('p', { class: 'credito' }, 'Este produto usa a API do TMDB, mas não é endossado nem certificado pelo TMDB.', el('br'), `Versão ${VERSAO}`)));
+  app.replaceChildren(casca);
+  pintarAvisos();
+  return casca;
 }
 
+function pintarAvisos() {
+  const selo = app.querySelector('.selo');
+  if (!selo) return;
+  selo.hidden = !avisosNovos;
+  selo.textContent = avisosNovos > 9 ? '9+' : avisosNovos;
+  selo.setAttribute('aria-label', `${avisosNovos} avisos novos`);
+}
+
+function irPara(endereco) {
+  if (location.hash === endereco) navegar();
+  else location.hash = endereco;
+}
+function irParaPessoa(id) { irPara(`#/pessoa/${id}`); }
 function irParaInicio() {
+  inicio = null; // tocar em Início sempre traz o feed atualizado
   scrollTo(0, 0);
   if (location.hash.length > 2) location.hash = '#/';
   else navegar();
-}
-function irParaPessoa(id) {
-  if (location.hash === `#/pessoa/${id}`) navegar();
-  else location.hash = `#/pessoa/${id}`;
 }
 
 function navegar() {
@@ -258,23 +407,35 @@ function navegar() {
     return telaDeEntrada(Boolean(c) || primeiroAcesso);
   }
   versaoDaTela++;
+  if (pararTrailer) pararTrailer();
+  if (inicio && inicio.casca.isConnected) inicio.altura = scrollY;
+
+  const pessoa = location.hash.match(/^#\/pessoa\/(\d+)$/);
+  const indicacao = location.hash.match(/^#\/indicacao\/(\d+)$/);
+  const ehInicio = !pessoa && !indicacao && !['#/avisos', '#/painel'].includes(location.hash);
+  if (ehInicio && inicio && Date.now() - inicio.hora < 10 * 60e3) {
+    document.title = NOME_DO_APP;
+    app.replaceChildren(inicio.casca);
+    pintarAvisos();
+    return scrollTo(0, inicio.altura);
+  }
   scrollTo(0, 0);
-  const m = location.hash.match(/^#\/pessoa\/(\d+)$/);
-  if (m) telaDePerfil(Number(m[1]));
+  if (pessoa) telaDePerfil(Number(pessoa[1]));
+  else if (indicacao) telaDaIndicacao(Number(indicacao[1]));
+  else if (location.hash === '#/avisos') telaDeAvisos();
   else if (location.hash === '#/painel' && eu.admin) telaDoPainel();
   else telaInicial();
 }
-addEventListener('hashchange', () => { if (janela.open) janela.close(); navegar(); });
+addEventListener('hashchange', () => { fecharTudo(); navegar(); });
 
 function telaInicial() {
   document.title = NOME_DO_APP;
-  const lista = el('div', { style: 'display:grid;gap:inherit' });
+  const lista = el('div', { class: 'lista' });
   const opcoes = [['', 'Tudo'], ['filme', 'Filmes'], ['serie', 'Séries']];
   const filtros = el('div', { class: 'filtros' }, opcoes.map(([valor, rotulo]) =>
     el('button', { type: 'button', 'aria-pressed': String(filtro === valor), onclick: (e) => {
       filtro = valor;
       for (const b of filtros.children) b.setAttribute('aria-pressed', String(b === e.currentTarget));
-      versaoDaTela++;
       carregar();
     } }, rotulo)));
   const carregar = () => carregarFeed(lista, filtro ? { tipo: filtro } : {}, () => vazio(
@@ -282,20 +443,65 @@ function telaInicial() {
     'Comece você: conte qual filme ou série vale a pena assistir.',
     el('button', { class: 'botao', type: 'button', onclick: abrirBusca }, 'Fazer uma indicação')));
 
-  moldura(
+  const casca = moldura('inicio',
+    el('button', { class: 'novas', type: 'button', hidden: true, onclick: irParaInicio }),
     el('div', { class: 'cartao indicar' },
       el('button', { class: 'convite', type: 'button', onclick: abrirBusca },
         avatar(eu.nome, eu.id), el('span', {}, 'O que você indica hoje?')),
       el('button', { class: 'botao leve largo', type: 'button', onclick: abrirGerador }, icone('dado'), 'Sem ideia? Gerar uma indicação')),
     filtros, lista);
+  inicio = { casca, altura: 0, hora: Date.now() };
   carregar();
+}
+
+async function telaDaIndicacao(id) {
+  const versao = versaoDaTela;
+  document.title = NOME_DO_APP;
+  const lista = el('div', { class: 'lista' }, esqueleto());
+  moldura('', el('button', { class: 'voltar', type: 'button', onclick: irParaInicio }, 'Ver todas as indicações'), lista);
+  try {
+    const { item } = await api(`indicacoes/${id}`);
+    if (versao === versaoDaTela) lista.replaceChildren(cartao(item, irParaInicio, true));
+  } catch (e) {
+    if (versao === versaoDaTela) lista.replaceChildren(vazio('Indicação fora do ar', e.message, ''));
+  }
+}
+
+async function telaDeAvisos() {
+  const versao = versaoDaTela;
+  document.title = `Avisos | ${NOME_DO_APP}`;
+  const lista = el('div', { class: 'cartao avisos' }, el('p', { class: 'suave' }, 'Carregando avisos…'));
+  moldura('avisos', el('h1', { class: 'titulo-da-tela' }, 'Avisos'), lista);
+  const frases = {
+    curtiu: (a) => ` curtiu sua indicação de ${a.titulo}`,
+    comentou: (a) => ` comentou na sua indicação de ${a.titulo}`,
+    respondeu: (a) => ` respondeu você em ${a.titulo}`,
+    curtiu_comentario: (a) => ` curtiu seu comentário em ${a.titulo}`,
+  };
+  try {
+    const { itens } = await api('avisos', 'POST');
+    if (versao !== versaoDaTela) return;
+    avisosNovos = 0;
+    pintarAvisos();
+    if (!itens.length) {
+      return lista.replaceWith(vazio('Nenhum aviso por enquanto', 'Quando alguém curtir, comentar ou responder você, aparece aqui.', ''));
+    }
+    lista.replaceChildren(...itens.map((a) => el('button', { class: `aviso-linha ${a.novo ? 'novo' : ''}`, type: 'button', onclick: () => irPara(`#/indicacao/${a.indicacao_id}`) },
+      avatar(a.pessoa, a.pessoa_id),
+      el('span', {},
+        el('span', {}, el('strong', {}, a.pessoa), frases[a.tipo](a)),
+        a.texto && el('span', { class: 'trecho' }, a.texto),
+        el('small', {}, haQuanto(a.criado_em))))));
+  } catch (e) {
+    if (versao === versaoDaTela) lista.replaceChildren(el('p', { class: 'erro' }, e.message));
+  }
 }
 
 async function telaDePerfil(id) {
   const versao = versaoDaTela;
   const cabeca = el('div', { class: 'cartao perfil' }, el('p', { class: 'suave' }, 'Carregando…'));
-  const lista = el('div', { style: 'display:grid;gap:inherit' });
-  moldura(cabeca, lista);
+  const lista = el('div', { class: 'lista' });
+  moldura(id === eu.id ? 'meu-perfil' : '', cabeca, lista);
   let u;
   try {
     u = (await api(`usuarios/${id}`)).usuario;
@@ -305,19 +511,23 @@ async function telaDePerfil(id) {
   }
   if (versao !== versaoDaTela) return;
   const souEu = u.id === eu.id;
-  document.title = `${u.nome} · ${NOME_DO_APP}`;
+  document.title = `${u.nome} | ${NOME_DO_APP}`;
+  const botoes = souEu ? [
+    el('button', { class: 'botao leve', type: 'button', onclick: trocarMeuPin }, 'Trocar meu PIN'),
+    el('button', { class: 'botao leve', type: 'button', onclick: sair }, 'Sair da conta'),
+  ] : eu.admin && !u.robo ? [
+    el('button', { class: 'botao leve', type: 'button', onclick: () => novoPin(u) }, 'Trocar PIN'),
+    el('button', { class: 'botao leve', type: 'button', onclick: () => removerPessoa(u, irParaInicio) }, 'Remover conta'),
+  ] : [];
   cabeca.replaceChildren(
-    avatar(u.nome, u.id, 'grande'),
+    avatar(u.nome, u.id, 'grande', u.robo),
     el('div', {}, el('h1', {}, u.nome),
-      el('p', { class: 'suave' }, `Aqui desde ${new Date(u.criado_em).toLocaleDateString('pt-BR', { month: 'long', year: 'numeric' })}`)),
-    souEu && el('button', { class: 'botao leve', type: 'button', onclick: sair }, 'Sair da conta'),
-    eu.admin && !souEu && el('button', { class: 'botao leve', type: 'button', onclick: () => novoPin(u) }, 'Trocar PIN'),
-    eu.admin && !souEu && el('button', { class: 'botao leve', type: 'button', onclick: () =>
-      removerPessoa(u, () => { history.replaceState(null, '', '#/'); navegar(); }) }, 'Remover conta'));
-  for (const filho of [...cabeca.childNodes]) if (filho.nodeType === 3) filho.remove();
+      el('p', { class: 'suave' }, u.robo ? 'Indica 2 filmes e 2 séries por dia, um famoso e um pouco conhecido de cada.'
+        : `Aqui desde ${new Date(u.criado_em).toLocaleDateString('pt-BR', { month: 'long', year: 'numeric' })}`)),
+    ...(botoes.length ? [el('div', { class: 'botoes' }, botoes)] : []));
   carregarFeed(lista, { usuario: id }, () => vazio(
-    souEu ? 'Você ainda não indicou nada' : 'Nenhuma indicação por enquanto',
-    souEu ? 'Suas indicações vão aparecer aqui.' : `Quando ${u.nome} indicar algo, aparece aqui.`,
+    souEu ? 'Você não tem indicação no ar' : 'Nenhuma indicação no ar',
+    souEu ? 'Suas indicações aparecem aqui e ficam 2 dias.' : `Quando ${u.nome} indicar algo, aparece aqui.`,
     souEu && el('button', { class: 'botao', type: 'button', onclick: abrirBusca }, 'Fazer uma indicação')));
 }
 
@@ -325,29 +535,55 @@ async function sair() {
   try {
     await api('sair', 'POST');
     eu = null;
+    inicio = null;
+    avisosNovos = 0;
     history.replaceState(null, '', '#/');
     telaDeEntrada();
   } catch (e) { avisar(e.message); }
 }
 
+function campoDePin(id, rotulo, completar) {
+  const campo = el('input', { id, type: 'password', inputmode: 'numeric', pattern: '[0-9]{4,6}', maxlength: 6, required: true, autocomplete: completar, title: 'De 4 a 6 números' });
+  return [campo, el('div', { class: 'campo' }, el('label', { for: id }, rotulo), campo)];
+}
+
+function trocarMeuPin() {
+  const erro = el('p', { class: 'erro', role: 'alert', hidden: true });
+  const [atual, linhaAtual] = campoDePin('pin-atual', 'PIN atual', 'current-password');
+  const [novo, linhaNovo] = campoDePin('pin-novo', 'PIN novo', 'new-password');
+  const salvar = el('button', { class: 'botao largo' }, 'Trocar PIN');
+  abrirJanela('Trocar meu PIN', el('form', { class: 'formulario', onsubmit: async (e) => {
+    e.preventDefault();
+    salvar.disabled = true;
+    try {
+      await api('meu-pin', 'POST', { atual: atual.value, novo: novo.value });
+      await fecharDialogo();
+      avisar('PIN trocado.');
+    } catch (f) { erro.textContent = f.message; erro.hidden = false; salvar.disabled = false; }
+  } }, linhaAtual, linhaNovo, erro, salvar), true);
+}
+
+/* ---------- Painel do administrador ---------- */
+
 let abaDoPainel = 'convites';
 
 function telaDoPainel() {
-  document.title = `Painel · ${NOME_DO_APP}`;
+  document.title = `Painel | ${NOME_DO_APP}`;
   const numeros = el('div', { class: 'numeros' });
-  const area = el('div', { style: 'display:grid;gap:inherit' });
+  const area = el('div', { class: 'lista' });
   const telas = {
     convites: painelDeConvites,
     pessoas: painelDePessoas,
     comentarios: painelDeComentarios,
+    robo: painelDoRobo,
     indicacoes: () => {
-      const lista = el('div', { style: 'display:grid;gap:inherit' });
+      const lista = el('div', { class: 'lista' });
       area.replaceChildren(lista);
       carregarFeed(lista, {}, () => vazio('Nenhuma indicação no ar', 'O que os clientes indicarem aparece aqui.', ''), null, atualizarNumeros);
     },
   };
   const mostrar = () => telas[abaDoPainel](area, atualizarNumeros);
-  const abas = el('div', { class: 'filtros abas-painel' }, [['convites', 'Convites'], ['pessoas', 'Pessoas'], ['indicacoes', 'Indicações'], ['comentarios', 'Comentários']].map(([valor, nome]) =>
+  const abas = el('div', { class: 'filtros' }, [['convites', 'Convites'], ['pessoas', 'Pessoas'], ['indicacoes', 'Indicações'], ['comentarios', 'Comentários'], ['robo', 'Robô']].map(([valor, nome]) =>
     el('button', { type: 'button', 'aria-pressed': String(abaDoPainel === valor), onclick: (e) => {
       abaDoPainel = valor;
       for (const b of abas.children) b.setAttribute('aria-pressed', String(b === e.currentTarget));
@@ -364,11 +600,48 @@ function telaDoPainel() {
     } catch (e) { numeros.replaceChildren(el('p', { class: 'erro' }, e.message)); }
   }
 
-  moldura(
-    el('div', { class: 'cartao formulario' }, el('h1', {}, 'Painel do administrador'), numeros),
-    abas, area);
+  moldura('painel', el('h1', { class: 'titulo-da-tela' }, 'Painel do administrador'), numeros, abas, area);
   atualizarNumeros();
   mostrar();
+}
+
+async function painelDoRobo(area, atualizarNumeros) {
+  const versao = versaoDaTela;
+  const cartaoDoRobo = el('div', { class: 'cartao formulario' }, el('p', { class: 'suave' }, 'Carregando…'));
+  area.replaceChildren(cartaoDoRobo);
+
+  function mostrar(r) {
+    const dia = r.ultimo_dia && r.ultimo_dia.split('-').reverse().join('/');
+    const mandar = async (e, corpo, mensagem) => {
+      const botoes = cartaoDoRobo.querySelectorAll('button');
+      botoes.forEach((b) => { b.disabled = true; });
+      try {
+        const novo = await api('robo', 'POST', corpo);
+        mostrar(novo);
+        avisar(mensagem(novo));
+        atualizarNumeros();
+        inicio = null;
+      } catch (f) {
+        avisar(f.message);
+        botoes.forEach((b) => { b.disabled = false; });
+      }
+    };
+    cartaoDoRobo.replaceChildren(
+      el('div', { class: 'quem' }, avatar('Robô', 0, '', true),
+        el('div', {}, el('strong', {}, r.ligado ? 'O robô está ligado' : 'O robô está desligado'),
+          el('small', {}, dia ? `Última publicação: ${dia}` : 'Ainda não publicou'))),
+      el('p', {}, 'Todo dia, na primeira visita depois das 6 h, ele indica 1 filme famoso, 1 filme pouco conhecido, 1 série famosa e 1 série pouco conhecida. Todos com nota 7 ou mais, sem repetir por 6 meses.'),
+      el('div', { class: 'botoes' },
+        el('button', { class: 'botao leve', type: 'button', onclick: (e) => mandar(e, { ligado: !r.ligado }, (n) => (n.ligado ? 'Robô ligado.' : 'Robô desligado.')) }, r.ligado ? 'Desligar' : 'Ligar'),
+        el('button', { class: 'botao', type: 'button', onclick: (e) => mandar(e, { publicar: true }, (n) => `O robô publicou ${n.publicadas} indicações.`) }, 'Publicar agora')));
+  }
+
+  try {
+    const r = await api('robo');
+    if (versao === versaoDaTela) mostrar(r);
+  } catch (e) {
+    if (versao === versaoDaTela) cartaoDoRobo.replaceChildren(el('p', { class: 'erro' }, e.message));
+  }
 }
 
 async function painelDePessoas(area, atualizarNumeros) {
@@ -396,7 +669,7 @@ async function painelDePessoas(area, atualizarNumeros) {
 
   function linha(u) {
     const detalhe = [u.admin && 'administrador', `entrou em ${new Date(u.criado_em).toLocaleDateString('pt-BR')}`,
-      u.convite?.nota && `convite: ${u.convite.nota}`].filter(Boolean).join(' · ');
+      u.convite?.nota && `convite: ${u.convite.nota}`].filter(Boolean).join(', ');
     return el('div', { class: 'pessoa' },
       el('div', { class: 'quem' }, avatar(u.nome, u.id),
         el('div', {}, el('button', { class: 'nome', type: 'button', onclick: () => irParaPessoa(u.id) }, u.nome), el('small', {}, detalhe))),
@@ -419,13 +692,13 @@ async function painelDeComentarios(area, atualizarNumeros, antes) {
       const n = el('div', { class: 'cartao' },
         el('div', { class: 'quem' }, avatar(c.usuario.nome, c.usuario.id),
           el('div', {}, el('button', { class: 'nome', type: 'button', onclick: () => irParaPessoa(c.usuario.id) }, c.usuario.nome),
-            el('small', {}, `em ${c.indicacao.titulo} · ${haQuanto(c.criado_em)}`)),
+            el('small', {}, `em ${c.indicacao.titulo}, ${haQuanto(c.criado_em)}`)),
           el('button', { class: 'icone', type: 'button', 'aria-label': `Apagar comentário de ${c.usuario.nome}`, onclick: () =>
             confirmar('Apagar comentário?', `"${c.texto}"`, 'Apagar', async () => {
               await api(`comentarios/${c.id}`, 'DELETE');
               n.remove();
-              atualizarNumeros();
-              avisar('Comentário apagado.');
+              inicio = null;
+              return () => { atualizarNumeros(); avisar('Comentário apagado.'); };
             }) }, icone('lixo'))),
         el('p', { class: 'fala' }, c.texto));
       return n;
@@ -447,8 +720,7 @@ async function painelDeComentarios(area, atualizarNumeros, antes) {
 function removerPessoa(u, depois) {
   confirmar(`Remover ${u.nome}?`, 'A conta, as indicações e os comentários são apagados. Para voltar, a pessoa precisa de outro convite.', 'Remover', async () => {
     await api(`usuarios/${u.id}`, 'DELETE');
-    depois();
-    avisar('Conta removida.');
+    return () => { inicio = null; depois(); avisar('Conta removida.'); };
   });
 }
 
@@ -500,7 +772,7 @@ function cartaoDeConvite(c, atualizarNumeros) {
       el('div', {},
         el('strong', { class: 'codigo' }, formatarCodigo(c.codigo)),
         el('small', { style: 'display:block' }, [c.nota,
-          c.max_usos === 1 ? (esgotado ? 'já usado' : 'ainda não usado') : `${c.usos} de ${c.max_usos} usados`].filter(Boolean).join(' · '))),
+          c.max_usos === 1 ? (esgotado ? 'já usado' : 'ainda não usado') : `${c.usos} de ${c.max_usos} usados`].filter(Boolean).join(', '))),
       el('button', { class: 'icone', type: 'button', 'aria-label': `Apagar convite ${c.codigo}`, onclick: () =>
         confirmar('Apagar convite?', 'O código para de funcionar. Quem já entrou com ele continua no app.', 'Apagar', async () => {
           await api(`convites/${c.id}`, 'DELETE');
@@ -525,7 +797,7 @@ function novoPin(u) {
     e.preventDefault();
     try {
       await api(`usuarios/${u.id}/pin`, 'POST', { pin: campo.value });
-      janela.close();
+      await fecharDialogo();
       avisar('PIN trocado. Avise a pessoa.');
     } catch (f) { erro.textContent = f.message; erro.hidden = false; }
   } },
@@ -538,37 +810,83 @@ function vazio(titulo, texto, botao) {
   return el('div', { class: 'cartao vazio' }, el('h2', {}, titulo), el('p', {}, texto), botao);
 }
 
+function esqueleto() {
+  return el('div', { class: 'cartao esqueleto', role: 'status', 'aria-label': 'Carregando' },
+    el('div', { class: 'e-linha' }), el('div', { class: 'e-cena' }), el('div', { class: 'e-linha' }), el('div', { class: 'e-linha curta' }));
+}
+
 /* ---------- Feed ---------- */
 
 async function carregarFeed(lista, filtros, quandoVazio, antes, aoApagar) {
-  const versao = versaoDaTela;
-  if (!antes) lista.replaceChildren(el('p', { class: 'cartao suave' }, 'Carregando indicações…'));
+  // Cada recomeço da lista ganha um número; resposta de um recomeço antigo é descartada.
+  if (!antes) {
+    lista.vez = (lista.vez || 0) + 1;
+    lista.replaceChildren(esqueleto(), esqueleto());
+  }
+  const vez = lista.vez;
   try {
     const consulta = new URLSearchParams(antes ? { ...filtros, antes } : filtros);
-    const { itens, tem_mais } = await api(`feed?${consulta}`);
-    if (versao !== versaoDaTela) return;
-    if (!antes) lista.replaceChildren();
-    if (!antes && !itens.length) return lista.append(quandoVazio());
+    const { itens, tem_mais, avisos } = await api(`feed?${consulta}`);
+    if (vez !== lista.vez) return;
+    if (!antes) {
+      lista.replaceChildren();
+      avisosNovos = avisos;
+      pintarAvisos();
+      if (itens.length) ultimaIndicacao = Math.max(ultimaIndicacao, itens[0].id);
+      if (!itens.length) return lista.append(quandoVazio());
+    }
     lista.append(...itens.map((i) => cartao(i, aoApagar)));
     if (tem_mais) {
       const mais = el('button', { class: 'botao leve largo', type: 'button', onclick: async () => {
         mais.disabled = true;
+        olheiro.disconnect();
         await carregarFeed(lista, filtros, quandoVazio, itens.at(-1).id, aoApagar);
         mais.remove();
       } }, 'Ver mais indicações');
+      // Carrega sozinho quando a pessoa chega perto do fim.
+      const olheiro = new IntersectionObserver(([e]) => { if (e.isIntersecting) mais.click(); }, { rootMargin: '600px' });
+      olheiro.observe(mais);
       lista.append(mais);
     }
   } catch (e) {
-    if (versao !== versaoDaTela) return;
+    if (vez !== lista.vez) return;
     const falha = el('div', { class: 'cartao vazio' }, el('p', { role: 'alert' }, e.message),
       el('button', { class: 'botao', type: 'button', onclick: () => { falha.remove(); carregarFeed(lista, filtros, quandoVazio, antes, aoApagar); } }, 'Tentar de novo'));
     if (antes) lista.append(falha); else lista.replaceChildren(falha);
   }
 }
 
-function cartao(item, aoApagar) {
+// O coração reage na hora e volta atrás se o servidor recusar.
+function botaoCurtir(item, caminho, rotulo) {
+  const total = el('b', {});
+  const botao = el('button', { class: 'curtir', type: 'button', onclick: async () => {
+    botao.disabled = true;
+    const antes = [item.curti, item.total_curtidas];
+    item.curti = !item.curti;
+    item.total_curtidas += item.curti ? 1 : -1;
+    pintar();
+    try {
+      const r = await api(caminho, 'POST', { curtir: item.curti });
+      item.total_curtidas = r.total;
+    } catch (e) {
+      [item.curti, item.total_curtidas] = antes;
+      avisar(e.message);
+    }
+    pintar();
+    botao.disabled = false;
+  } }, icone('coracao'), el('span', {}, rotulo), total);
+  function pintar() {
+    botao.classList.toggle('curtiu', item.curti);
+    botao.setAttribute('aria-pressed', String(item.curti));
+    total.textContent = item.total_curtidas || '';
+  }
+  pintar();
+  return botao;
+}
+
+function cartao(item, aoApagar, aberta = false) {
   const podeApagar = item.usuario_id === eu.id || eu.admin;
-  const raiz = el('article', { class: 'cartao' });
+  const raiz = el('article', { class: 'cartao indicacao' });
 
   const sinopse = el('p', { class: 'sinopse curta' }, item.sinopse || 'Sinopse não disponível em português.');
   const verMais = el('button', { class: 'ver-mais', type: 'button', hidden: true, onclick: () => {
@@ -577,100 +895,118 @@ function cartao(item, aoApagar) {
   } }, 'Ver mais');
   requestAnimationFrame(() => { verMais.hidden = sinopse.scrollHeight <= sinopse.clientHeight + 2; });
 
-  const totalCurtidas = el('span', {});
-  const curtir = el('button', { type: 'button', onclick: async () => {
-    curtir.disabled = true;
-    const antes = [item.curti, item.total_curtidas];
-    item.curti = !item.curti;
-    item.total_curtidas += item.curti ? 1 : -1;
-    pintar();
-    try {
-      const r = await api(`indicacoes/${item.id}/curtir`, 'POST', { curtir: item.curti });
-      item.total_curtidas = r.total;
-    } catch (e) {
-      [item.curti, item.total_curtidas] = antes;
-      avisar(e.message);
-    }
-    pintar();
-    curtir.disabled = false;
-  } }, icone('coracao'), totalCurtidas);
-
-  const totalComentarios = el('span', {});
+  const totalComentarios = el('b', {});
+  const contar = () => { totalComentarios.textContent = item.total_comentarios || ''; };
   const area = el('div', { class: 'comentarios', hidden: true });
   const comentar = el('button', { type: 'button', 'aria-expanded': 'false', onclick: () => {
     area.hidden = !area.hidden;
     comentar.setAttribute('aria-expanded', String(!area.hidden));
-    if (!area.hidden) abrirComentarios(area, item, pintar);
-  } }, icone('balao'), totalComentarios);
+    if (!area.hidden) abrirComentarios(area, item, contar);
+  } }, icone('balao'), el('span', {}, 'Comentar'), totalComentarios);
+  contar();
 
-  function pintar() {
-    curtir.className = item.curti ? 'curtiu' : '';
-    curtir.setAttribute('aria-pressed', String(item.curti));
-    totalCurtidas.textContent = item.total_curtidas ? `Curtir · ${item.total_curtidas}` : 'Curtir';
-    totalComentarios.textContent = item.total_comentarios ? `Comentar · ${item.total_comentarios}` : 'Comentar';
-  }
-  pintar();
-
-  raiz.append(
+  const restante = 1 - (Date.now() - new Date(item.criado_em)) / (DIAS_NO_AR * 864e5);
+  const imagem = cena(item);
+  raiz.append(...[
     el('div', { class: 'quem' },
-      avatar(item.usuario_nome, item.usuario_id),
+      avatar(item.usuario_nome, item.usuario_id, '', item.robo),
       el('div', {},
         el('button', { class: 'nome', type: 'button', onclick: () => irParaPessoa(item.usuario_id) }, item.usuario_nome),
-        el('small', {}, `indicou ${item.tipo === 'filme' ? 'um filme' : 'uma série'} · ${haQuanto(item.criado_em)} · ${saiEm(item.criado_em)}`)),
-      podeApagar ? el('button', { class: 'icone', type: 'button', 'aria-label': `Apagar indicação de ${item.titulo}`, onclick: () =>
+        el('small', {}, `indicou ${item.tipo === 'filme' ? 'um filme' : 'uma série'} ${haQuanto(item.criado_em)}`)),
+      podeApagar && el('button', { class: 'icone', type: 'button', 'aria-label': `Apagar indicação de ${item.titulo}`, onclick: () =>
         confirmar('Apagar indicação?', `"${item.titulo}" sai do feed, junto com as curtidas e os comentários.`, 'Apagar', async () => {
           await api(`indicacoes/${item.id}`, 'DELETE');
           raiz.remove();
-          aoApagar?.();
-          avisar('Indicação apagada.');
-        }) }, icone('lixo')) : ''),
-    item.texto ? el('p', { class: 'fala' }, item.texto) : '',
-    el('div', { class: 'titulo' }, capa(item, 342),
-      el('div', {}, el('h2', {}, item.titulo), el('p', { class: 'dados' }, dadosDoTitulo(item)), sinopse, verMais)),
-    el('div', { class: 'acoes' }, curtir, comentar), area);
+          if (location.hash.length > 2) inicio = null;
+          return () => { if (aoApagar) aoApagar(); avisar('Indicação apagada.'); };
+        }) }, icone('lixo'))),
+    item.texto && el('p', { class: 'fala' }, item.texto),
+    imagem,
+    el('div', { class: `titulo ${imagem ? 'sobre' : ''}` }, capaQueAmplia(item),
+      el('div', {}, el('h2', {}, item.titulo), ficha(item))),
+    el('div', {}, sinopse, verMais),
+    el('div', { class: 'acoes' }, botaoCurtir(item, `indicacoes/${item.id}/curtir`, 'Curtir'), comentar),
+    el('div', { class: 'tempo' }, el('span', { class: 'barra' }, el('span', { style: `width:${Math.max(2, Math.min(100, restante * 100))}%` })), saiEm(item.criado_em)),
+    area,
+  ].filter(Boolean));
+  if (aberta) comentar.click();
   return raiz;
 }
 
-async function abrirComentarios(area, item, pintar) {
-  const lista = el('div', { style: 'display:grid;gap:12px' }, el('p', { class: 'suave' }, 'Carregando comentários…'));
+async function abrirComentarios(area, item, contar) {
+  const lista = el('div', { class: 'conversa' }, el('p', { class: 'suave' }, 'Carregando comentários…'));
   const campo = el('input', { 'aria-label': 'Seu comentário', placeholder: 'Escreva um comentário', maxlength: 500, required: true, autocomplete: 'off', enterkeyhint: 'send' });
   const enviar = el('button', { class: 'botao' }, 'Enviar');
+  const respondendo = el('p', { class: 'respondendo', hidden: true });
+  let alvo = null; // comentário que está sendo respondido
+
+  function responder(c) {
+    alvo = c;
+    respondendo.hidden = !c;
+    if (!c) return;
+    respondendo.replaceChildren(el('span', {}, 'Respondendo ', el('strong', {}, c.usuario_nome)),
+      el('button', { type: 'button', onclick: () => responder(null) }, 'Cancelar'));
+    campo.focus();
+  }
+
   area.replaceChildren(lista, el('form', { class: 'comentar', onsubmit: async (e) => {
     e.preventDefault();
     if (!campo.value.trim()) return;
     enviar.disabled = true;
     try {
-      const r = await api(`indicacoes/${item.id}/comentarios`, 'POST', { texto: campo.value });
-      lista.append(linha(r.item));
+      // Resposta a uma resposta fica na mesma conversa, com o nome da pessoa na frente.
+      const mencao = alvo && alvo.resposta_a ? `@${alvo.usuario_nome} ` : '';
+      const r = await api(`indicacoes/${item.id}/comentarios`, 'POST',
+        { texto: (mencao + campo.value).slice(0, 500), ...(alvo && { resposta_a: alvo.id }) });
+      colocar(r.item);
       campo.value = '';
+      responder(null);
       item.total_comentarios++;
-      pintar();
+      contar();
     } catch (f) { avisar(f.message); }
     enviar.disabled = false;
-  } }, campo, enviar));
+  } }, respondendo, campo, enviar));
+
+  const respostas = new Map(); // comentário principal -> lugar das respostas dele
+
+  function colocar(c) {
+    if (c.resposta_a) {
+      // Se o comentário principal já saiu do ar, a resposta sai junto.
+      if (respostas.has(c.resposta_a)) respostas.get(c.resposta_a).append(linha(c));
+      return;
+    }
+    const lugar = el('div', { class: 'respostas' });
+    respostas.set(c.id, lugar);
+    lista.append(el('div', { class: 'fio' }, linha(c), lugar));
+  }
 
   function linha(c) {
-    const n = el('div', { class: 'comentario' }, avatar(c.usuario.nome, c.usuario.id, 'pequeno'),
-      el('div', { style: 'min-width:0' },
+    const n = el('div', { class: 'comentario' }, avatar(c.usuario_nome, c.usuario_id, 'pequeno'),
+      el('div', {},
         el('div', { class: 'balao' },
-          el('button', { class: 'nome', type: 'button', onclick: () => irParaPessoa(c.usuario.id) }, c.usuario.nome),
+          el('button', { class: 'nome', type: 'button', onclick: () => irParaPessoa(c.usuario_id) }, c.usuario_nome),
           el('p', {}, c.texto)),
         el('div', { class: 'rodape' }, el('span', {}, haQuanto(c.criado_em)),
-          (c.usuario.id === eu.id || eu.admin) && el('button', { type: 'button', onclick: () =>
-            confirmar('Apagar comentário?', `"${c.texto}"`, 'Apagar', async () => {
+          botaoCurtir(c, `comentarios/${c.id}/curtir`, 'Curtir'),
+          el('button', { type: 'button', onclick: () => responder(c) }, 'Responder'),
+          (c.usuario_id === eu.id || eu.admin) && el('button', { type: 'button', onclick: () =>
+            confirmar('Apagar comentário?', `"${c.texto}"${c.resposta_a ? '' : ' As respostas dele também são apagadas.'}`, 'Apagar', async () => {
               await api(`comentarios/${c.id}`, 'DELETE');
-              n.remove();
-              item.total_comentarios--;
-              pintar();
+              const fio = c.resposta_a ? n : n.closest('.fio');
+              item.total_comentarios -= fio.querySelectorAll('.comentario').length || 1;
+              fio.remove();
+              contar();
+              if (alvo && !campo.isConnected) responder(null);
             }) }, 'Apagar'))));
     return n;
   }
 
   try {
     const { itens } = await api(`indicacoes/${item.id}/comentarios`);
-    lista.replaceChildren(...itens.map(linha));
-    item.total_comentarios = Math.max(item.total_comentarios, itens.length);
-    pintar();
+    lista.replaceChildren();
+    itens.forEach(colocar);
+    item.total_comentarios = lista.querySelectorAll('.comentario').length;
+    contar();
   } catch (e) {
     lista.replaceChildren(el('p', { class: 'erro' }, e.message));
   }
@@ -693,7 +1029,7 @@ function abrirBusca() {
         : itens.length ? 'Toque no título que você quer indicar' : `Nada encontrado para "${termo}". Tente outro nome.`;
       lista.replaceChildren(...itens.map((i) =>
         el('button', { class: 'resultado', type: 'button', onclick: () => escrever(i) }, capa(i, 154),
-          el('span', {}, el('strong', {}, i.titulo), el('span', { class: 'suave' }, dadosDoTitulo(i))))));
+          el('span', {}, el('strong', {}, i.titulo), ficha(i)))));
     } catch (e) {
       if (este !== pedido) return;
       lista.replaceChildren();
@@ -777,8 +1113,8 @@ function abrirGerador() {
     if (mensagem) resultado.append(el('p', { class: 'suave' }, mensagem));
     if (i) {
       resultado.append(
-        el('div', { class: 'titulo', style: 'margin:0' }, capa(i, 342),
-          el('div', {}, el('h2', {}, i.titulo), el('p', { class: 'dados' }, dadosDoTitulo(i)),
+        el('div', { class: 'titulo', style: 'margin:0' }, capaQueAmplia(i),
+          el('div', {}, el('h2', {}, i.titulo), ficha(i),
             el('p', { class: 'sinopse curta' }, i.sinopse || 'Sinopse não disponível em português.'))),
         el('button', { class: 'botao largo', type: 'button', onclick: () => escrever(i, abrirGerador) }, 'Indicar este título'));
     }
@@ -832,7 +1168,7 @@ function escrever(item, voltar = abrirBusca) {
     erro.hidden = true;
     try {
       await api('indicacoes', 'POST', { tipo: item.tipo, tmdb_id: item.tmdb_id, texto: texto.value });
-      janela.close();
+      await fecharDialogo();
       filtro = '';
       irParaInicio();
       avisar('Indicação publicada!');
@@ -844,14 +1180,38 @@ function escrever(item, voltar = abrirBusca) {
   } }, 'Publicar');
 
   abrirJanela('Sua indicação', [
-    el('div', { class: 'titulo', style: 'margin:0' }, capa(item, 342),
-      el('div', {}, el('h2', {}, item.titulo), el('p', { class: 'dados' }, dadosDoTitulo(item)),
+    el('div', { class: 'titulo', style: 'margin:0' }, capaQueAmplia(item),
+      el('div', {}, el('h2', {}, item.titulo), ficha(item),
         el('p', { class: 'sinopse curta' }, item.sinopse || 'Sinopse não disponível em português.'))),
     el('div', { class: 'campo' }, el('label', { for: 'texto' }, 'Por que vale a pena?'), texto, el('small', {}, `Se preferir, pode deixar em branco. A indicação fica ${DIAS_NO_AR} dias no ar e depois some sozinha.`)),
     erro,
     el('div', { class: 'botoes' }, el('button', { class: 'botao leve', type: 'button', onclick: voltar }, 'Trocar título'), publicar),
   ]);
 }
+
+/* ---------- Novidades ---------- */
+// Pergunta de vez em quando se chegou algo novo, só com o app aberto na tela.
+
+let ultimaPergunta = 0;
+async function perguntarNovidades() {
+  if (!eu || document.hidden || Date.now() - ultimaPergunta < 60e3) return;
+  ultimaPergunta = Date.now();
+  try {
+    const r = await api(`novidades?desde=${ultimaIndicacao}`);
+    if (!eu) return;
+    avisosNovos = r.avisos;
+    if (location.hash === '#/avisos') avisosNovos = 0;
+    pintarAvisos();
+    const botao = inicio && inicio.casca.querySelector('.novas');
+    if (botao && r.novas) {
+      botao.textContent = r.novas === 1 ? 'Ver 1 indicação nova' : `Ver ${r.novas} indicações novas`;
+      botao.hidden = false;
+    }
+  } catch { /* tenta de novo na próxima */ }
+}
+setTimeout(perguntarNovidades, 20e3);
+setInterval(perguntarNovidades, 3 * 60e3);
+document.addEventListener('visibilitychange', perguntarNovidades);
 
 /* ---------- Início ---------- */
 
