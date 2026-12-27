@@ -569,7 +569,7 @@ async function notificar(env, site, { pessoas, menos, leve = false, admins = fal
   const enderecos = await db(env, 'rpc/para_notificar', 'POST', { p_pessoas: quem, p_leve: leve, p_admins: admins });
   await Promise.all(enderecos.slice(0, 20).map(async (endereco) => {
     const r = await fetch(endereco, { method: 'POST', headers: {
-      Authorization: await autorizacao(env, new URL(endereco).origin, site), TTL: '86400', Topic: 'avisos', Urgency: leve ? 'low' : 'normal',
+      Authorization: await autorizacao(env, new URL(endereco).origin, site), TTL: '86400', Topic: 'avisos', Urgency: 'high', // alta: chega mesmo com o celular em repouso
     } });
     // O aparelho não existe mais: esquece o endereço.
     if (r.status === 404 || r.status === 410) await db(env, `aparelhos?endereco=eq.${encodeURIComponent(endereco)}`, 'DELETE');
