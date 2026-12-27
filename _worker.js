@@ -10,7 +10,10 @@ const MENSAGENS = {
 };
 
 const DIAS_DE_SESSAO = 90;
-const POR_PAGINA = 15;
+const POR_PAGINA = 10;
+const LIMITE_POR_REDE = 60;  // entradas e cadastros, por rede, a cada 10 minutos
+const LIMITE_DE_ACOES = 60;  // curtir, guardar, denunciar..., por pessoa, por minuto
+const LIMITE_DE_BUSCAS = 40; // buscas e gerador, por pessoa, por minuto
 const DIAS_NO_AR = 2; // o mesmo prazo está no supabase.sql e no app.js
 
 class Erro extends Error {
@@ -60,46 +63,72 @@ async function api(request, env, url, ctx) {
     corpo = (await request.json().catch(() => null)) || {};
   }
 
-  if (rota === 'POST cadastro') return cadastrar(env, corpo);
-  if (rota === 'POST entrar') return entrar(env, corpo);
+  if (rota === 'POST cadastro' || rota === 'POST entrar') {
+    limitar(`rede:${request.headers.get('CF-Connecting-IP') || ''}`, LIMITE_POR_REDE, 600);
+    return rota === 'POST entrar' ? entrar(request, env, corpo) : cadastrar(env, corpo);
+  }
 
   const token = lerCookie(request, 'sessao');
-  const eu = await usuarioDaSessao(env, token);
+  const hash = token ? await sha256(token) : null;
+
+  // As duas consultas mais comuns conferem a sessão junto, em uma ida só ao banco.
+  if (rota === 'GET feed') {
+    manutencao(env, ctx);
+    return feed(env, token, hash, url.searchParams);
+  }
+  if (rota === 'GET novidades') return novidades(env, hash, url.searchParams.get('desde'));
+
+  const eu = await usuarioDaSessao(env, hash);
   if (rota === 'GET eu') {
     const primeiroAcesso = !eu && !(await temConta(env));
     return json({ usuario: eu, primeiro_acesso: primeiroAcesso });
   }
   if (rota === 'POST sair') {
-    if (token) await db(env, `sessoes?token_hash=eq.${await sha256(token)}`, 'DELETE');
+    if (hash) {
+      sessoesLembradas.delete(hash);
+      await db(env, `sessoes?token_hash=eq.${hash}`, 'DELETE');
+      if (eu && corpo.aparelho) await desligarAparelho(env, eu, corpo.aparelho);
+    }
     return json({ ok: true }, 200, { 'Set-Cookie': cookieDeSessao('', 0) });
   }
   if (!eu) throw new Erro(401, 'Entre na sua conta para continuar.');
+  if (metodo !== 'GET') limitar(`acao:${eu.id}`, LIMITE_DE_ACOES, 60);
+  if (recurso === 'buscar' || recurso === 'gerar') limitar(`busca:${eu.id}`, LIMITE_DE_BUSCAS, 60);
 
+  const avisar = (quem) => ctx.waitUntil(notificar(env, url.origin, quem).catch(console.error));
   const id = idTexto ? numero(idTexto) : null;
   switch (rota) {
     case 'GET buscar': return buscar(env, url.searchParams.get('q'));
     case 'GET gerar': return gerar(env, url.searchParams);
-    case 'GET feed':
-      manutencao(env, ctx);
-      return feed(env, eu, url.searchParams);
-    case 'GET novidades': return novidades(env, eu, url.searchParams.get('desde'));
-    case 'POST avisos': return verAvisos(env, eu);
-    case 'POST meu-pin': return trocarMeuPin(env, eu, token, corpo);
+    case 'POST avisos': return verAvisos(env, eu, corpo);
+    case 'POST meu-pin': return trocarMeuPin(env, eu, hash, corpo);
+    case 'DELETE minha-conta': return apagarMinhaConta(env, eu, hash, corpo.pin);
+    case 'GET lista': return minhaLista(env, eu);
+    case 'POST lista': return guardar(env, eu, corpo);
+    case 'DELETE lista': return tirarDaLista(env, eu, corpo);
+    case 'GET aparelho': return json({ chave: (await chaveDasNotificacoes(env)).publica });
+    case 'POST aparelho': return ligarAparelho(env, eu, corpo.endereco);
+    case 'DELETE aparelho': await desligarAparelho(env, eu, corpo.endereco); return json({ ok: true });
+    case 'POST denuncias': return denunciar(env, eu, corpo, avisar);
+    case 'GET denuncias': soAdmin(eu); return json({ itens: await db(env, 'rpc/listar_denuncias', 'POST', {}) });
+    case 'DELETE denuncias': return arquivarDenuncia(env, eu, corpo);
+    case 'GET populares': soAdmin(eu); return json({ itens: await db(env, 'rpc/mais_populares', 'POST', {}) });
+    case 'GET copia': return copiaDeSeguranca(env, eu);
     case 'GET robo': return situacaoDoRobo(env, eu);
     case 'POST robo': return comandarRobo(env, eu, corpo);
     case 'GET indicacoes/:id': return umaIndicacao(env, eu, id);
-    case 'POST indicacoes': return indicar(env, eu, corpo);
-    case 'DELETE indicacoes/:id': return apagar(env, eu, 'indicacoes', id);
-    case 'POST indicacoes/:id/curtir': return curtir(env, eu, id, corpo.curtir !== false);
-    case 'GET indicacoes/:id/comentarios': return listarComentarios(env, eu, id);
-    case 'POST indicacoes/:id/comentarios': return comentar(env, eu, id, corpo);
-    case 'POST comentarios/:id/curtir': return curtirComentario(env, eu, id, corpo.curtir !== false);
+    case 'POST indicacoes': return indicar(env, eu, corpo, avisar);
+    case 'DELETE indicacoes/:id': return apagarIndicacao(env, eu, id);
+    case 'POST indicacoes/:id/curtir': return curtir(env, eu, 'curtir', id, corpo.curtir !== false, avisar);
+    case 'GET indicacoes/:id/comentarios': return json({ itens: await db(env, 'rpc/conversa', 'POST', { p_usuario: eu.id, p_indicacao: id }) });
+    case 'POST indicacoes/:id/comentarios': return comentar(env, eu, id, corpo, avisar);
+    case 'POST comentarios/:id/curtir': return curtir(env, eu, 'curtir_comentario', id, corpo.curtir !== false, avisar);
     case 'GET comentarios': return comentariosRecentes(env, eu, url.searchParams.get('antes'));
-    case 'DELETE comentarios/:id': return apagar(env, eu, 'comentarios', id);
+    case 'DELETE comentarios/:id': return apagarComentario(env, eu, id);
     case 'GET usuarios/:id': return perfil(env, id);
     case 'DELETE usuarios/:id': return removerConta(env, eu, id);
     case 'GET usuarios': return listarPessoas(env, eu, url.searchParams.get('q'));
-    case 'GET painel': soAdmin(eu); return json(await db(env, 'rpc/resumo_do_painel', 'POST', {}));
+    case 'GET painel': soAdmin(eu); return json(await db(env, 'rpc/painel', 'POST', {}));
     case 'GET convites': return listarConvites(env, eu);
     case 'POST convites': return criarConvite(env, eu, corpo);
     case 'DELETE convites/:id': return apagarConvite(env, eu, id);
@@ -135,7 +164,7 @@ async function cadastrar(env, corpo) {
   return abrirSessao(env, criado);
 }
 
-async function entrar(env, corpo) {
+async function entrar(request, env, corpo) {
   const chave = chaveDoNome(String(corpo.nome || ''));
   const pin = String(corpo.pin || '');
   const incorreto = new Erro(401, 'Nome ou PIN incorreto.');
@@ -143,32 +172,69 @@ async function entrar(env, corpo) {
 
   const [u] = await db(env, `usuarios?nome_chave=eq.${encodeURIComponent(chave)}&robo=is.false&select=id,nome,admin,pin_hash,pin_sal`);
   if (!u) throw incorreto;
-  const permitido = await db(env, 'rpc/registrar_tentativa', 'POST', { p_id: u.id });
-  if (permitido !== true) {
-    throw new Erro(429, 'Muitas tentativas erradas. Espere 15 minutos e tente de novo.');
-  }
-  if ((await hashDoPin(pin, u.pin_sal)) !== u.pin_hash) throw incorreto;
 
-  await db(env, `usuarios?id=eq.${u.id}`, 'PATCH', { tentativas: 0, bloqueado_ate: null });
-  await db(env, `sessoes?expira_em=lt.${new Date().toISOString()}`, 'DELETE');
-  return abrirSessao(env, { id: u.id, nome: u.nome, admin: u.admin });
+  // As tentativas são contadas por aparelho. Quem já entrou antes neste aparelho tem uma marca
+  // assinada no navegador, então um estranho errando o PIN não consegue travar o dono.
+  const marca = await assinar(env, `aparelho:${u.id}`);
+  const conhecido = (lerCookie(request, 'aparelhos') || '').split('.').includes(marca);
+  const rede = request.headers.get('CF-Connecting-IP') || '';
+  const origem = conhecido ? `conhecido:${marca}` : `rede:${await assinar(env, `rede:${rede}`)}`;
+  await conferirPin(env, u, pin, origem, conhecido, incorreto);
+
+  const marcas = [marca, ...(lerCookie(request, 'aparelhos') || '').split('.').filter((m) => m && m !== marca)].slice(0, 5);
+  return abrirSessao(env, { id: u.id, nome: u.nome, admin: u.admin }, marcas);
 }
 
-async function abrirSessao(env, usuario) {
+async function conferirPin(env, u, pin, origem, conhecido, incorreto) {
+  const permitido = await db(env, 'rpc/tentar_pin', 'POST', { p_id: u.id, p_origem: origem, p_conhecido: conhecido });
+  if (permitido !== true) throw new Erro(429, 'Muitas tentativas erradas. Espere 15 minutos e tente de novo.');
+  if ((await hashDoPin(pin, u.pin_sal)) !== u.pin_hash) throw incorreto;
+  await db(env, `tentativas_pin?usuario_id=eq.${u.id}&origem=eq.${origem}`, 'DELETE');
+}
+
+async function abrirSessao(env, usuario, marcas) {
   const token = aleatorio(32);
   await db(env, 'sessoes', 'POST', {
     token_hash: await sha256(token),
     usuario_id: usuario.id,
     expira_em: new Date(Date.now() + DIAS_DE_SESSAO * 864e5).toISOString(),
   });
-  return json({ usuario }, 200, { 'Set-Cookie': cookieDeSessao(token, DIAS_DE_SESSAO * 86400) });
+  const lembrar = (marcas || [await assinar(env, `aparelho:${usuario.id}`)]).join('.');
+  return json({ usuario }, 200, { 'Set-Cookie': [
+    cookieDeSessao(token, DIAS_DE_SESSAO * 86400),
+    `aparelhos=${lembrar}; Path=/api/entrar; HttpOnly; Secure; SameSite=Lax; Max-Age=${400 * 86400}`,
+  ] });
 }
 
-async function usuarioDaSessao(env, token) {
-  if (!token) return null;
-  const [s] = await db(env, `sessoes?token_hash=eq.${await sha256(token)}` +
+// Lembra a sessão por 1 minuto na memória do servidor, para não consultar o banco a cada toque.
+const sessoesLembradas = new Map();
+async function usuarioDaSessao(env, hash) {
+  if (!hash) return null;
+  const lembrada = sessoesLembradas.get(hash);
+  if (lembrada && lembrada.ate > Date.now()) return lembrada.usuario;
+  const [s] = await db(env, `sessoes?token_hash=eq.${hash}` +
     `&expira_em=gt.${new Date().toISOString()}&select=usuario:usuarios(id,nome,admin)`);
-  return s ? s.usuario : null;
+  if (!s) { sessoesLembradas.delete(hash); return null; }
+  lembrarSessao(hash, s.usuario);
+  return s.usuario;
+}
+
+function lembrarSessao(hash, usuario) {
+  if (sessoesLembradas.size > 2000) sessoesLembradas.clear();
+  sessoesLembradas.set(hash, { usuario, ate: Date.now() + 60e3 });
+}
+
+// Freio contra excesso de pedidos. Fica na memória do servidor e não gasta o banco.
+const contagens = new Map();
+function limitar(chave, maximo, segundos) {
+  const agora = Date.now();
+  let c = contagens.get(chave);
+  if (!c || c.ate < agora) {
+    if (contagens.size > 5000) contagens.clear();
+    c = { total: 0, ate: agora + segundos * 1000 };
+    contagens.set(chave, c);
+  }
+  if (++c.total > maximo) throw new Erro(429, 'Muitos pedidos seguidos. Espere um pouco e tente de novo.');
 }
 
 async function perfil(env, id) {
@@ -186,23 +252,30 @@ async function redefinirPin(env, eu, id, pinNovo) {
   }, 'return=representation');
   if (!u) throw new Erro(404, 'Essa conta não existe mais.');
   await db(env, `sessoes?usuario_id=eq.${id}`, 'DELETE');
+  sessoesLembradas.clear();
   return json({ ok: true });
 }
 
 // A própria pessoa troca o PIN, informando o atual. Os outros aparelhos saem da conta.
-async function trocarMeuPin(env, eu, token, corpo) {
+async function trocarMeuPin(env, eu, hash, corpo) {
   const novo = validarPinNovo(corpo.novo);
   if (eu.admin && novo.length < 6) throw new Erro(400, 'A conta do administrador precisa de um PIN de 6 números.');
-  const [u] = await db(env, `usuarios?id=eq.${eu.id}&select=pin_hash,pin_sal`);
-  if ((await db(env, 'rpc/registrar_tentativa', 'POST', { p_id: eu.id })) !== true) {
-    throw new Erro(429, 'Muitas tentativas erradas. Espere 15 minutos e tente de novo.');
-  }
-  if ((await hashDoPin(String(corpo.atual || ''), u.pin_sal)) !== u.pin_hash) throw new Erro(400, 'O PIN atual está errado.');
+  const [u] = await db(env, `usuarios?id=eq.${eu.id}&select=id,pin_hash,pin_sal`);
+  await conferirPin(env, u, String(corpo.atual || ''), `sessao:${hash.slice(0, 24)}`, true, new Erro(400, 'O PIN atual está errado.'));
   const sal = aleatorio(16);
-  await db(env, `usuarios?id=eq.${eu.id}`, 'PATCH',
-    { pin_sal: sal, pin_hash: await hashDoPin(novo, sal), tentativas: 0, bloqueado_ate: null });
-  await db(env, `sessoes?usuario_id=eq.${eu.id}&token_hash=neq.${await sha256(token)}`, 'DELETE');
+  await db(env, `usuarios?id=eq.${eu.id}`, 'PATCH', { pin_sal: sal, pin_hash: await hashDoPin(novo, sal) });
+  await db(env, `sessoes?usuario_id=eq.${eu.id}&token_hash=neq.${hash}`, 'DELETE');
+  sessoesLembradas.clear();
   return json({ ok: true });
+}
+
+async function apagarMinhaConta(env, eu, hash, pin) {
+  if (eu.admin) throw new Erro(400, 'A conta do administrador não pode ser apagada pelo app.');
+  const [u] = await db(env, `usuarios?id=eq.${eu.id}&select=id,pin_hash,pin_sal`);
+  await conferirPin(env, u, String(pin || ''), `sessao:${hash.slice(0, 24)}`, true, new Erro(400, 'O PIN está errado.'));
+  await db(env, `usuarios?id=eq.${eu.id}&admin=is.false`, 'DELETE');
+  sessoesLembradas.clear();
+  return json({ ok: true }, 200, { 'Set-Cookie': cookieDeSessao('', 0) });
 }
 
 async function listarPessoas(env, eu, q) {
@@ -218,6 +291,7 @@ async function removerConta(env, eu, id) {
   // Contas de administrador não podem ser removidas pelo app.
   const [u] = await db(env, `usuarios?id=eq.${id}&admin=is.false&robo=is.false&select=id`, 'DELETE', undefined, 'return=representation');
   if (!u) throw new Erro(404, 'Não foi possível remover essa conta.');
+  sessoesLembradas.clear();
   return json({ ok: true });
 }
 
@@ -264,53 +338,52 @@ function codigoDeConvite() {
 
 /* ---------- Feed ---------- */
 
-async function feed(env, eu, filtros) {
-  let consulta = `feed?order=id.desc&limit=${POR_PAGINA + 1}`;
+async function feed(env, token, hash, filtros) {
   const tipo = filtros.get('tipo');
-  if (tipo === 'filme' || tipo === 'serie') consulta += `&tipo=eq.${tipo}`;
-  if (filtros.get('usuario')) consulta += `&usuario_id=eq.${numero(filtros.get('usuario'))}`;
-  if (filtros.get('antes')) consulta += `&id=lt.${numero(filtros.get('antes'))}`;
-
-  const [linhas, avisos] = await Promise.all([
-    db(env, consulta),
-    filtros.get('antes') ? null : db(env, 'rpc/contar_avisos', 'POST', { p_id: eu.id }),
-  ]);
-  const itens = linhas.slice(0, POR_PAGINA);
-  await marcarCurtidas(env, eu, itens);
-  return json({ itens, tem_mais: linhas.length > POR_PAGINA, avisos });
+  const r = hash && await db(env, 'rpc/abrir', 'POST', {
+    p_token: hash,
+    p_tipo: tipo === 'filme' || tipo === 'serie' ? tipo : null,
+    p_pessoa: filtros.get('usuario') ? numero(filtros.get('usuario')) : null,
+    p_antes: filtros.get('antes') ? numero(filtros.get('antes')) : null,
+    p_limite: POR_PAGINA + 1,
+  });
+  if (!r) throw new Erro(401, 'Entre na sua conta para continuar.');
+  lembrarSessao(hash, r.usuario);
+  return json({
+    usuario: r.usuario, itens: r.itens.slice(0, POR_PAGINA), tem_mais: r.itens.length > POR_PAGINA,
+    avisos: r.avisos, denuncias: r.denuncias,
+  }, 200, r.renovou ? { 'Set-Cookie': cookieDeSessao(token, DIAS_DE_SESSAO * 86400) } : {});
 }
 
-async function marcarCurtidas(env, eu, itens) {
-  if (itens.length) {
-    const minhas = await db(env, `curtidas?usuario_id=eq.${eu.id}` +
-      `&indicacao_id=in.(${itens.map((i) => i.id).join(',')})&select=indicacao_id`);
-    const curtidas = new Set(minhas.map((c) => c.indicacao_id));
-    for (const i of itens) i.curti = curtidas.has(i.id);
-  }
-}
-
+// Uma indicação só. Se ela estiver junto com outra do mesmo título, devolve a principal.
 async function umaIndicacao(env, eu, id) {
-  const itens = await db(env, `feed?id=eq.${id}`);
-  if (!itens.length) throw new Erro(404, 'Essa indicação já saiu do ar.');
-  await marcarCurtidas(env, eu, itens);
-  return json({ item: itens[0] });
+  let [item] = await db(env, `feed?id=eq.${id}`);
+  if (!item) {
+    const [i] = await db(env, `indicacoes?id=eq.${id}&select=tipo,tmdb_id`);
+    if (i) [item] = await db(env, `feed?tipo=eq.${i.tipo}&tmdb_id=eq.${i.tmdb_id}`);
+  }
+  if (!item) throw new Erro(404, 'Essa indicação já saiu do ar.');
+  const [curtida, guardada] = await Promise.all([
+    db(env, `curtidas?usuario_id=eq.${eu.id}&indicacao_id=eq.${item.id}&select=indicacao_id`),
+    db(env, `lista?usuario_id=eq.${eu.id}&tipo=eq.${item.tipo}&tmdb_id=eq.${item.tmdb_id}&select=tmdb_id`),
+  ]);
+  return json({ item: { ...item, curti: curtida.length > 0, na_lista: guardada.length > 0 } });
 }
 
 // Consulta leve que o app faz de tempos em tempos: tem indicação nova? tem aviso novo?
-async function novidades(env, eu, desde) {
-  const [novas, avisos] = await Promise.all([
-    db(env, `feed?id=gt.${numero(desde || 0)}&usuario_id=neq.${eu.id}&select=id&limit=20`),
-    db(env, 'rpc/contar_avisos', 'POST', { p_id: eu.id }),
-  ]);
-  return json({ novas: novas.length, avisos });
+async function novidades(env, hash, desde) {
+  const r = hash && await db(env, 'rpc/novidades', 'POST', { p_token: hash, p_desde: numero(desde || 0) });
+  if (!r) throw new Erro(401, 'Entre na sua conta para continuar.');
+  return json(r);
 }
 
-async function verAvisos(env, eu) {
+async function verAvisos(env, eu, corpo) {
   const [u] = await db(env, `usuarios?id=eq.${eu.id}&select=avisos_vistos_em`);
-  const itens = await db(env, 'rpc/avisos', 'POST', { p_id: eu.id });
-  for (const a of itens) a.novo = new Date(a.criado_em) > new Date(u.avisos_vistos_em);
+  let itens = await db(env, 'rpc/avisos_novos', 'POST', { p_id: eu.id });
   // Marca até o aviso mais recente que foi mostrado, para não perder um que chegue agora.
   if (itens.length) await db(env, `usuarios?id=eq.${eu.id}`, 'PATCH', { avisos_vistos_em: itens[0].criado_em });
+  for (const a of itens) a.novo = new Date(a.criado_em) > new Date(u.avisos_vistos_em);
+  if (corpo.versao !== 3) itens = itens.filter((a) => a.tipo !== 'tambem'); // app antigo ainda aberto no celular
   return json({ itens });
 }
 
@@ -325,63 +398,46 @@ function manutencao(env, ctx) {
   })().catch(console.error));
 }
 
-async function indicar(env, eu, corpo) {
+async function indicar(env, eu, corpo, avisar) {
   if (corpo.tipo !== 'filme' && corpo.tipo !== 'serie') throw new Erro(400, 'Escolha um filme ou uma série.');
   const tmdbId = numero(corpo.tmdb_id);
   const texto = String(corpo.texto || '').trim();
   if (texto.length > 500) throw new Erro(400, 'O texto pode ter no máximo 500 letras.');
 
   // Os dados vêm direto do TMDB, então ninguém consegue publicar capa ou título falso.
-  const d = await tmdb(env, ...detalhes(corpo.tipo, tmdbId));
-  await apagarAntigos(env); // libera o título se a indicação anterior já venceu
-  let criada;
+  const d = await fichaDoTitulo(env, corpo.tipo, tmdbId);
+  let r;
   try {
-    [criada] = await db(env, 'indicacoes?select=id', 'POST', {
-      ...ficha(d, corpo.tipo),
-      usuario_id: eu.id,
-      texto,
-    }, 'return=representation');
+    r = await db(env, 'rpc/publicar', 'POST', { p_usuario: eu.id, p_d: d, p_texto: texto });
   } catch (e) {
     if (e.codigo === '23505') throw new Erro(409, 'Você já indicou esse título.');
+    if (e.codigo === 'P4290') throw new Erro(429, 'Você já fez 15 indicações hoje. Amanhã tem mais!');
     throw e;
   }
-  const [item] = await db(env, `feed?id=eq.${criada.id}`);
-  return json({ item: { ...item, curti: false } }, 201);
+  const juntou = r.principal !== r.id;
+  if (juntou) avisar({ pessoas: [r.dono], menos: eu.id });
+  const [item] = await db(env, `feed?id=eq.${r.principal}`);
+  return json({ item: { ...item, curti: false }, juntou }, 201);
 }
 
-async function curtir(env, eu, id, quer) {
-  if (quer) {
-    await comIndicacao(db(env, 'curtidas?on_conflict=indicacao_id,usuario_id', 'POST',
-      { indicacao_id: id, usuario_id: eu.id }, 'resolution=ignore-duplicates'));
-  } else {
-    await db(env, `curtidas?indicacao_id=eq.${id}&usuario_id=eq.${eu.id}`, 'DELETE');
-  }
-  const [i] = await db(env, `feed?id=eq.${id}&select=total_curtidas`);
-  if (!i) throw new Erro(404, 'Essa indicação foi apagada.');
-  return json({ curti: quer, total: i.total_curtidas });
+// Se o título já está no ar ou guardado por alguém, usa os dados do Supabase e não chama o TMDB.
+async function fichaDoTitulo(env, tipo, tmdbId) {
+  const [noAr] = await db(env, `indicacoes?tipo=eq.${tipo}&tmdb_id=eq.${tmdbId}&order=id.desc&limit=1` +
+    '&select=tipo,tmdb_id,titulo,ano,generos,capa,sinopse,nota,trailer,fundo');
+  return noAr || ficha(await tmdb(env, ...detalhes(tipo, tmdbId)), tipo);
 }
 
-async function listarComentarios(env, eu, id) {
-  const [linhas, minhas] = await Promise.all([
-    db(env, `conversas?indicacao_id=eq.${id}&order=id.desc&limit=300`),
-    db(env, `curtidas_comentarios?usuario_id=eq.${eu.id}&select=comentario_id,comentarios!inner(indicacao_id)` +
-      `&comentarios.indicacao_id=eq.${id}`),
-  ]);
-  const curtidos = new Set(minhas.map((c) => c.comentario_id));
-  return json({ itens: linhas.reverse().map((c) => ({ ...c, curti: curtidos.has(c.id) })) });
+async function apagarIndicacao(env, eu, id) {
+  const ok = await db(env, 'rpc/apagar_indicacao', 'POST', { p_id: id, p_usuario: eu.id, p_admin: eu.admin });
+  if (!ok) throw new Erro(404, 'Não foi possível apagar.');
+  return json({ ok: true });
 }
 
-async function curtirComentario(env, eu, id, quer) {
-  const [ativo] = await db(env, `conversas?id=eq.${id}&select=id`);
-  if (!ativo) throw new Erro(404, 'Esse comentário já saiu do ar.');
-  if (quer) {
-    await db(env, 'curtidas_comentarios?on_conflict=comentario_id,usuario_id', 'POST',
-      { comentario_id: id, usuario_id: eu.id }, 'resolution=ignore-duplicates');
-  } else {
-    await db(env, `curtidas_comentarios?comentario_id=eq.${id}&usuario_id=eq.${eu.id}`, 'DELETE');
-  }
-  const [c] = await db(env, `conversas?id=eq.${id}&select=total_curtidas`);
-  return json({ curti: quer, total: c ? c.total_curtidas : 0 });
+async function curtir(env, eu, funcao, id, quer, avisar) {
+  const r = await db(env, `rpc/${funcao}`, 'POST', { p_usuario: eu.id, p_id: id, p_quer: quer });
+  if (!r) throw new Erro(404, funcao === 'curtir' ? 'Essa indicação já saiu do ar.' : 'Esse comentário já saiu do ar.');
+  if (r.nova) avisar({ pessoas: [r.dono], menos: eu.id, leve: true });
+  return json({ curti: quer, total: r.total });
 }
 
 // Todos os comentários no ar, para o painel do administrador.
@@ -393,31 +449,165 @@ async function comentariosRecentes(env, eu, antes) {
   return json({ itens: itens.slice(0, 30), tem_mais: itens.length > 30 });
 }
 
-async function comentar(env, eu, id, corpo) {
+async function comentar(env, eu, id, corpo, avisar) {
   const texto = String(corpo.texto || '').trim();
   if (!texto) throw new Erro(400, 'Escreva alguma coisa antes de enviar.');
   if (texto.length > 500) throw new Erro(400, 'O comentário pode ter no máximo 500 letras.');
-  const [ativa] = await db(env, `feed?id=eq.${id}&select=id`);
-  if (!ativa) throw new Erro(404, 'Essa indicação já saiu do ar.');
-
-  const novo = { indicacao_id: id, usuario_id: eu.id, texto };
-  if (corpo.resposta_a) {
-    const [alvo] = await db(env, `conversas?id=eq.${numero(corpo.resposta_a)}&indicacao_id=eq.${id}&select=id,resposta_a,usuario_id`);
-    if (!alvo) throw new Erro(404, 'O comentário que você ia responder já saiu do ar.');
-    novo.resposta_a = alvo.resposta_a || alvo.id; // as respostas ficam todas no mesmo nível
-    novo.resposta_para = alvo.usuario_id;
+  let c;
+  try {
+    c = await db(env, 'rpc/comentar', 'POST', {
+      p_usuario: eu.id, p_indicacao: id, p_texto: texto, p_resposta: corpo.resposta_a ? numero(corpo.resposta_a) : null,
+    });
+  } catch (e) {
+    if (e.codigo === 'P4041') throw new Erro(404, 'Essa indicação já saiu do ar.');
+    if (e.codigo === 'P4042') throw new Erro(404, 'O comentário que você ia responder já saiu do ar.');
+    if (e.codigo === 'P4290') throw new Erro(429, 'Você comentou muitas vezes seguidas. Espere um minuto.');
+    throw e;
   }
-  const [c] = await comIndicacao(db(env, 'comentarios?select=id,indicacao_id,resposta_a,texto,criado_em,usuario_id', 'POST',
-    novo, 'return=representation'));
+  avisar({ pessoas: [c.dono, c.resposta_para], menos: eu.id });
   return json({ item: { ...c, usuario_nome: eu.nome, total_curtidas: 0, curti: false } }, 201);
 }
 
-async function apagar(env, eu, tabela, id) {
+async function apagarComentario(env, eu, id) {
   const dono = eu.admin ? '' : `&usuario_id=eq.${eu.id}`;
-  const apagados = await db(env, `${tabela}?id=eq.${id}${dono}&select=id`, 'DELETE', undefined, 'return=representation');
+  const apagados = await db(env, `comentarios?id=eq.${id}${dono}&select=id`, 'DELETE', undefined, 'return=representation');
   if (!apagados.length) throw new Erro(404, 'Não foi possível apagar.');
   return json({ ok: true });
 }
+
+/* ---------- Quero ver ---------- */
+
+async function minhaLista(env, eu) {
+  return json({ itens: await db(env, `lista?usuario_id=eq.${eu.id}&order=criado_em.desc&limit=300` +
+    '&select=tipo,tmdb_id,titulo,ano,generos,capa,sinopse,nota,trailer') });
+}
+
+async function guardar(env, eu, corpo) {
+  const dados = { p_usuario: eu.id, p_indicacao: null, p_d: null };
+  if (corpo.indicacao_id) {
+    dados.p_indicacao = numero(corpo.indicacao_id);
+  } else {
+    if (corpo.tipo !== 'filme' && corpo.tipo !== 'serie') throw new Erro(400, 'Escolha um filme ou uma série.');
+    dados.p_d = await fichaDoTitulo(env, corpo.tipo, numero(corpo.tmdb_id));
+  }
+  try {
+    if (!(await db(env, 'rpc/guardar', 'POST', dados))) throw new Erro(404, 'Essa indicação já saiu do ar.');
+  } catch (e) {
+    if (e.codigo === 'P4230') throw new Erro(400, 'Sua lista chegou a 300 títulos. Tire alguns para guardar mais.');
+    throw e;
+  }
+  return json({ ok: true }, 201);
+}
+
+async function tirarDaLista(env, eu, corpo) {
+  if (corpo.tipo !== 'filme' && corpo.tipo !== 'serie') throw new Erro(400, 'Pedido inválido.');
+  await db(env, `lista?usuario_id=eq.${eu.id}&tipo=eq.${corpo.tipo}&tmdb_id=eq.${numero(corpo.tmdb_id)}`, 'DELETE');
+  return json({ ok: true });
+}
+
+/* ---------- Denúncias ---------- */
+
+function alvoDaDenuncia(corpo) {
+  return corpo.comentario_id ? { comentario_id: numero(corpo.comentario_id) } : { indicacao_id: numero(corpo.indicacao_id) };
+}
+
+async function denunciar(env, eu, corpo, avisar) {
+  const alvo = alvoDaDenuncia(corpo);
+  try {
+    await db(env, 'denuncias', 'POST', { autor_id: eu.id, ...alvo });
+    avisar({ pessoas: [], admins: true, menos: eu.id });
+  } catch (e) {
+    if (e.codigo === '23503') throw new Erro(404, 'Isso já saiu do ar.');
+    if (e.codigo !== '23505') throw e; // já tinha denunciado: responde como se fosse a primeira
+  }
+  return json({ ok: true }, 201);
+}
+
+async function arquivarDenuncia(env, eu, corpo) {
+  soAdmin(eu);
+  const [[campo, valor]] = Object.entries(alvoDaDenuncia(corpo));
+  await db(env, `denuncias?${campo}=eq.${valor}`, 'DELETE');
+  return json({ ok: true });
+}
+
+async function copiaDeSeguranca(env, eu) {
+  soAdmin(eu);
+  const texto = await db(env, 'rpc/copia_de_seguranca', 'POST', {});
+  const dia = new Date(Date.now() + FUSO * 36e5).toISOString().slice(0, 10);
+  return new Response(texto, { headers: {
+    'Content-Type': 'application/sql; charset=utf-8', 'Cache-Control': 'no-store',
+    'Content-Disposition': `attachment; filename="copia-indica-ai-${dia}.sql"`,
+  } });
+}
+
+/* ---------- Notificações ---------- */
+// A notificação vai sem conteúdo: ela só acorda o app no celular, e o app busca o texto aqui.
+// Assim nenhuma mensagem passa por servidores de fora, e o servidor quase não gasta processamento.
+
+const SERVICOS_DE_NOTIFICACAO = /(^|\.)(fcm\.googleapis\.com|push\.services\.mozilla\.com|push\.apple\.com|notify\.windows\.com)$/;
+
+function enderecoValido(endereco) {
+  try {
+    const u = new URL(String(endereco));
+    return u.protocol === 'https:' && SERVICOS_DE_NOTIFICACAO.test(u.hostname) && u.href.length <= 1000;
+  } catch { return false; }
+}
+
+async function ligarAparelho(env, eu, endereco) {
+  if (!enderecoValido(endereco)) throw new Erro(400, 'Este navegador não aceita notificações.');
+  await db(env, 'rpc/ligar_aparelho', 'POST', { p_usuario: eu.id, p_endereco: endereco });
+  return json({ ok: true }, 201);
+}
+
+async function desligarAparelho(env, eu, endereco) {
+  await db(env, `aparelhos?usuario_id=eq.${eu.id}&endereco=eq.${encodeURIComponent(String(endereco))}`, 'DELETE');
+}
+
+async function notificar(env, site, { pessoas, menos, leve = false, admins = false }) {
+  const quem = [...new Set(pessoas)].filter((p) => p && p !== menos);
+  if (!quem.length && !admins) return;
+  const enderecos = await db(env, 'rpc/para_notificar', 'POST', { p_pessoas: quem, p_leve: leve, p_admins: admins });
+  await Promise.all(enderecos.slice(0, 20).map(async (endereco) => {
+    const r = await fetch(endereco, { method: 'POST', headers: {
+      Authorization: await autorizacao(env, new URL(endereco).origin, site), TTL: '86400', Topic: 'avisos', Urgency: leve ? 'low' : 'normal',
+    } });
+    // O aparelho não existe mais: esquece o endereço.
+    if (r.status === 404 || r.status === 410) await db(env, `aparelhos?endereco=eq.${encodeURIComponent(endereco)}`, 'DELETE');
+  }));
+}
+
+// A chave é criada uma vez, sozinha, e fica guardada no Supabase.
+let chaveLembrada = null;
+async function chaveDasNotificacoes(env) {
+  if (chaveLembrada) return chaveLembrada;
+  let [c] = await db(env, 'config?chave=eq.notificacoes&select=valor');
+  if (!c) {
+    const par = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+    await db(env, 'config?on_conflict=chave', 'POST', { chave: 'notificacoes', valor: {
+      publica: base64url(await crypto.subtle.exportKey('raw', par.publicKey)),
+      privada: await crypto.subtle.exportKey('jwk', par.privateKey),
+    } }, 'resolution=ignore-duplicates');
+    [c] = await db(env, 'config?chave=eq.notificacoes&select=valor');
+  }
+  const privada = await crypto.subtle.importKey('jwk', c.valor.privada, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
+  chaveLembrada = { publica: c.valor.publica, privada };
+  return chaveLembrada;
+}
+
+const autorizacoes = new Map();
+async function autorizacao(env, servico, site) {
+  const pronta = autorizacoes.get(servico);
+  if (pronta && pronta.ate > Date.now()) return pronta.texto;
+  const { publica, privada } = await chaveDasNotificacoes(env);
+  const parte = (o) => base64url(new TextEncoder().encode(JSON.stringify(o)));
+  const corpo = `${parte({ typ: 'JWT', alg: 'ES256' })}.${parte({ aud: servico, exp: Math.floor(Date.now() / 1000) + 12 * 3600, sub: site })}`;
+  const assinatura = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, privada, new TextEncoder().encode(corpo));
+  const texto = `vapid t=${corpo}.${base64url(assinatura)}, k=${publica}`;
+  autorizacoes.set(servico, { texto, ate: Date.now() + 6 * 36e5 });
+  return texto;
+}
+
+/* ---------- Limpeza ---------- */
 
 function apagarAntigos(env) {
   return db(env, 'rpc/apagar_antigos', 'POST', {});
@@ -425,15 +615,6 @@ function apagarAntigos(env) {
 
 function limite() {
   return new Date(Date.now() - DIAS_NO_AR * 864e5).toISOString();
-}
-
-async function comIndicacao(promessa) {
-  try {
-    return await promessa;
-  } catch (e) {
-    if (e.codigo === '23503') throw new Erro(404, 'Essa indicação foi apagada.');
-    throw e;
-  }
 }
 
 /* ---------- Robô ---------- */
@@ -764,6 +945,17 @@ async function sha256(texto) {
   return hex(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(texto)));
 }
 
+// Assina um texto com a chave secreta do servidor. Serve para reconhecer um aparelho sem guardar nada dele.
+async function assinar(env, texto) {
+  const te = new TextEncoder();
+  const chave = await crypto.subtle.importKey('raw', te.encode(env.SUPABASE_API_KEY.trim()), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return hex(await crypto.subtle.sign('HMAC', chave, te.encode(texto))).slice(0, 32);
+}
+
+function base64url(dados) {
+  return btoa(String.fromCharCode(...new Uint8Array(dados))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
 function aleatorio(bytes) {
   return hex(crypto.getRandomValues(new Uint8Array(bytes)));
 }
@@ -781,9 +973,8 @@ function cookieDeSessao(token, segundos) {
   return `sessao=${token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${segundos}`;
 }
 
-function json(dados, status = 200, headers = {}) {
-  return new Response(JSON.stringify(dados), {
-    status,
-    headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers },
-  });
+function json(dados, status = 200, extras = {}) {
+  const headers = new Headers({ 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  for (const [nome, valor] of Object.entries(extras)) for (const v of [].concat(valor)) headers.append(nome, v);
+  return new Response(JSON.stringify(dados), { status, headers });
 }

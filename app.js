@@ -1,7 +1,7 @@
 // Para trocar o nome do app, mude aqui (e no <title> do index.html e no manifest.json).
 const NOME_DO_APP = 'Indica Aí';
 const FRASE = 'Filmes e séries indicados por quem assiste com você.';
-const VERSAO = '1.2';
+const VERSAO = '1.3';
 
 // O mesmo prazo está no supabase.sql e no _worker.js.
 const DIAS_NO_AR = 2;
@@ -17,6 +17,7 @@ let convite = '';           // código que veio no link do convite
 let primeiroAcesso = false; // site novo: a primeira conta é a do administrador
 let versaoDaTela = 0;       // evita que uma resposta atrasada escreva na tela errada
 let avisosNovos = 0;
+let denuncias = 0;         // só para o administrador
 let ultimaIndicacao = 0;    // a mais nova que já apareceu no feed
 let inicio = null;          // tela inicial guardada, para voltar ao mesmo ponto
 history.scrollRestoration = 'manual';
@@ -49,6 +50,9 @@ const DESENHOS = {
   pessoa: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4.5 20.5c.8-4 3.8-5.5 7.5-5.5s6.7 1.5 7.5 5.5',
   ajustes: 'M4 7h9M17 7h3M4 17h3M11 17h9M15 5v4M9 15v4',
   tocar: 'M8 5.5v13l10.5-6.5z',
+  marcador: 'M7 4h10v16l-5-4-5 4z',
+  bandeira: 'M6 21V4h11l-2.5 4L17 12H6',
+  sinoAtivo: 'M6 17V11a6 6 0 0 1 12 0v6l1.5 1.5h-15zM10 21h4M3 6l2-2M21 6l-2-2',
   robo: 'M6 9h12a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1zM12 9V5M12 5h.01M9.5 13h.01M14.5 13h.01M10 16h4M3 13v2M21 13v2',
 };
 function icone(nome) {
@@ -76,12 +80,32 @@ async function api(caminho, metodo = 'GET', corpo) {
   const dados = await r.json().catch(() => ({}));
   if (r.ok) return dados;
   if (r.status === 401 && eu) {
-    eu = null;
-    inicio = null;
+    esquecerConta();
     fecharTudo();
     telaDeEntrada();
   }
-  throw new Error(dados.erro || 'Algo deu errado. Tente de novo em instantes.');
+  throw Object.assign(new Error(dados.erro || 'Algo deu errado. Tente de novo em instantes.'), { status: r.status });
+}
+
+// O último feed fica no celular, para o app abrir na hora na próxima visita.
+const LUGAR = 'indica-ai-feed';
+function guardarFeed(itens) {
+  try { localStorage.setItem(LUGAR, JSON.stringify({ versao: VERSAO, usuario: eu, itens })); } catch { /* sem espaço */ }
+}
+function feedGuardado() {
+  try {
+    const g = JSON.parse(localStorage.getItem(LUGAR));
+    if (!g || g.versao !== VERSAO || !g.usuario) return null;
+    g.itens = g.itens.filter((i) => Date.now() - new Date(i.criado_em) < DIAS_NO_AR * 864e5);
+    return g.itens.length ? g : null;
+  } catch { return null; }
+}
+function esquecerConta() {
+  eu = null;
+  inicio = null;
+  avisosNovos = 0;
+  denuncias = 0;
+  try { localStorage.removeItem(LUGAR); } catch { /* nada guardado */ }
 }
 
 let tempoDoAviso;
@@ -321,6 +345,7 @@ function telaDeEntrada(criando = primeiroAcesso) {
       primeiroAcesso = false;
       if (location.hash.startsWith('#/convite/')) history.replaceState(null, '', '#/');
       navegar();
+      religarNotificacao();
     } catch (f) {
       erro.textContent = f.message;
       erro.hidden = false;
@@ -337,7 +362,8 @@ function telaDeEntrada(criando = primeiroAcesso) {
     erro, enviar,
     !primeiroAcesso && (criando
       ? botaoWhatsApp('convite', 'Pedir convite no WhatsApp')
-      : botaoWhatsApp('pin', 'Esqueci meu PIN')));
+      : botaoWhatsApp('pin', 'Esqueci meu PIN')),
+    el('a', { class: 'link', href: '#/regras' }, 'Regras e privacidade'));
 
   app.replaceChildren(el('div', { class: 'entrada' },
     el('div', { class: 'entrada-topo' }, el('h1', {}, NOME_DO_APP), el('p', {}, FRASE)),
@@ -364,9 +390,12 @@ function moldura(ativo, ...conteudo) {
     el('div', { class: 'lado' },
       el('header', { class: 'topo' },
         el('button', { class: 'logo', type: 'button', onclick: irParaInicio }, el('span', { class: 'marca' }, icone('tocar')), NOME_DO_APP),
-        eu.admin
-          ? el('button', { class: 'chamar', type: 'button', onclick: () => irPara('#/painel') }, icone('ajustes'), 'Painel')
-          : botaoWhatsApp('ajuda', 'WhatsApp', 'chamar')),
+        el('div', { class: 'topo-lado' },
+          el('button', { class: 'guardados', type: 'button', 'aria-label': 'Quero ver', 'aria-current': ativo === 'lista' ? 'page' : null, onclick: () => irPara('#/lista') },
+            icone('marcador'), el('span', {}, 'Quero ver')),
+          eu.admin
+            ? el('button', { class: 'chamar', type: 'button', onclick: () => irPara('#/painel') }, icone('ajustes'), 'Painel', el('span', { class: 'selo de-denuncia', hidden: true }))
+            : botaoWhatsApp('ajuda', 'WhatsApp', 'chamar'))),
       el('nav', { class: 'menu', 'aria-label': 'Menu' },
         item('inicio', 'Início', 'casa', irParaInicio),
         item('ideias', 'Ideias', 'dado', abrirGerador),
@@ -374,18 +403,31 @@ function moldura(ativo, ...conteudo) {
         item('avisos', 'Avisos', 'sino', () => irPara('#/avisos'), el('span', { class: 'selo', hidden: true })),
         item('meu-perfil', 'Perfil', 'pessoa', () => irPara(`#/pessoa/${eu.id}`)))),
     el('main', {}, conteudo,
-      el('p', { class: 'credito' }, 'Este produto usa a API do TMDB, mas não é endossado nem certificado pelo TMDB.', el('br'), `Versão ${VERSAO}`)));
+      rodape()));
   app.replaceChildren(casca);
   pintarAvisos();
   return casca;
 }
 
+function rodape() {
+  const logo = el('img', { class: 'logo-tmdb', alt: 'TMDB', width: 120, height: 16, loading: 'lazy',
+    src: 'https://www.themoviedb.org/assets/2/v4/logos/v2/blue_short-8e7b30f73a4020692ccca9c88bafe5dcb6f8a62a4c6bc55cd9ba82bb2cd95f6c.svg' });
+  logo.addEventListener('error', () => logo.remove(), { once: true });
+  return el('footer', { class: 'credito' }, logo,
+    el('p', {}, 'Este produto usa a API do TMDB, mas não é endossado nem certificado pelo TMDB.'),
+    el('p', {}, el('a', { class: 'link', href: '#/regras' }, 'Regras e privacidade')),
+    el('p', {}, `Versão ${VERSAO}`));
+}
+
 function pintarAvisos() {
-  const selo = app.querySelector('.selo');
-  if (!selo) return;
-  selo.hidden = !avisosNovos;
-  selo.textContent = avisosNovos > 9 ? '9+' : avisosNovos;
-  selo.setAttribute('aria-label', `${avisosNovos} avisos novos`);
+  const pintar = (selo, total, nome) => {
+    if (!selo) return;
+    selo.hidden = !total;
+    selo.textContent = total > 9 ? '9+' : total;
+    selo.setAttribute('aria-label', `${total} ${nome}`);
+  };
+  pintar(app.querySelector('.menu .selo'), avisosNovos, 'avisos novos');
+  pintar(app.querySelector('.de-denuncia'), denuncias, 'denúncias');
 }
 
 function irPara(endereco) {
@@ -401,6 +443,7 @@ function irParaInicio() {
 }
 
 function navegar() {
+  if (location.hash === '#/regras') { versaoDaTela++; scrollTo(0, 0); return telaDeRegras(); }
   if (!eu) {
     const c = location.hash.match(/^#\/convite\/([\w-]{4,20})$/);
     if (c) convite = c[1];
@@ -412,7 +455,7 @@ function navegar() {
 
   const pessoa = location.hash.match(/^#\/pessoa\/(\d+)$/);
   const indicacao = location.hash.match(/^#\/indicacao\/(\d+)$/);
-  const ehInicio = !pessoa && !indicacao && !['#/avisos', '#/painel'].includes(location.hash);
+  const ehInicio = !pessoa && !indicacao && !['#/avisos', '#/painel', '#/lista'].includes(location.hash);
   if (ehInicio && inicio && Date.now() - inicio.hora < 10 * 60e3) {
     document.title = NOME_DO_APP;
     app.replaceChildren(inicio.casca);
@@ -423,12 +466,14 @@ function navegar() {
   if (pessoa) telaDePerfil(Number(pessoa[1]));
   else if (indicacao) telaDaIndicacao(Number(indicacao[1]));
   else if (location.hash === '#/avisos') telaDeAvisos();
+  else if (location.hash === '#/lista') telaDaLista();
   else if (location.hash === '#/painel' && eu.admin) telaDoPainel();
   else telaInicial();
 }
 addEventListener('hashchange', () => { fecharTudo(); navegar(); });
 
-function telaInicial() {
+// previa: indicações guardadas no celular. pronto: resposta que o app já buscou ao abrir.
+function telaInicial({ previa, pronto } = {}) {
   document.title = NOME_DO_APP;
   const lista = el('div', { class: 'lista' });
   const opcoes = [['', 'Tudo'], ['filme', 'Filmes'], ['serie', 'Séries']];
@@ -438,10 +483,10 @@ function telaInicial() {
       for (const b of filtros.children) b.setAttribute('aria-pressed', String(b === e.currentTarget));
       carregar();
     } }, rotulo)));
-  const carregar = () => carregarFeed(lista, filtro ? { tipo: filtro } : {}, () => vazio(
+  const carregar = (inicial) => carregarFeed(lista, filtro ? { tipo: filtro } : {}, () => vazio(
     'Ninguém indicou nada ainda',
     'Comece você: conte qual filme ou série vale a pena assistir.',
-    el('button', { class: 'botao', type: 'button', onclick: abrirBusca }, 'Fazer uma indicação')));
+    el('button', { class: 'botao', type: 'button', onclick: abrirBusca }, 'Fazer uma indicação')), null, null, inicial);
 
   const casca = moldura('inicio',
     el('button', { class: 'novas', type: 'button', hidden: true, onclick: irParaInicio }),
@@ -451,7 +496,7 @@ function telaInicial() {
       el('button', { class: 'botao leve largo', type: 'button', onclick: abrirGerador }, icone('dado'), 'Sem ideia? Gerar uma indicação')),
     filtros, lista);
   inicio = { casca, altura: 0, hora: Date.now() };
-  carregar();
+  carregar({ previa, pronto });
 }
 
 async function telaDaIndicacao(id) {
@@ -471,15 +516,16 @@ async function telaDeAvisos() {
   const versao = versaoDaTela;
   document.title = `Avisos | ${NOME_DO_APP}`;
   const lista = el('div', { class: 'cartao avisos' }, el('p', { class: 'suave' }, 'Carregando avisos…'));
-  moldura('avisos', el('h1', { class: 'titulo-da-tela' }, 'Avisos'), lista);
+  moldura('avisos', el('h1', { class: 'titulo-da-tela' }, 'Avisos'), conviteDeNotificacao(), lista);
   const frases = {
     curtiu: (a) => ` curtiu sua indicação de ${a.titulo}`,
     comentou: (a) => ` comentou na sua indicação de ${a.titulo}`,
     respondeu: (a) => ` respondeu você em ${a.titulo}`,
     curtiu_comentario: (a) => ` curtiu seu comentário em ${a.titulo}`,
+    tambem: (a) => ` também indicou ${a.titulo}`,
   };
   try {
-    const { itens } = await api('avisos', 'POST');
+    const { itens } = await api('avisos', 'POST', { versao: 3 });
     if (versao !== versaoDaTela) return;
     avisosNovos = 0;
     pintarAvisos();
@@ -513,8 +559,12 @@ async function telaDePerfil(id) {
   const souEu = u.id === eu.id;
   document.title = `${u.nome} | ${NOME_DO_APP}`;
   const botoes = souEu ? [
+    el('button', { class: 'botao leve', type: 'button', onclick: () => irPara('#/lista') }, 'Quero ver'),
+    botaoDeNotificacao(),
     el('button', { class: 'botao leve', type: 'button', onclick: trocarMeuPin }, 'Trocar meu PIN'),
+    pedidoDeInstalar && el('button', { class: 'botao leve', type: 'button', onclick: instalar }, 'Pôr na tela inicial'),
     el('button', { class: 'botao leve', type: 'button', onclick: sair }, 'Sair da conta'),
+    !eu.admin && el('button', { class: 'botao leve', type: 'button', onclick: apagarMinhaConta }, 'Apagar minha conta'),
   ] : eu.admin && !u.robo ? [
     el('button', { class: 'botao leve', type: 'button', onclick: () => novoPin(u) }, 'Trocar PIN'),
     el('button', { class: 'botao leve', type: 'button', onclick: () => removerPessoa(u, irParaInicio) }, 'Remover conta'),
@@ -524,7 +574,7 @@ async function telaDePerfil(id) {
     el('div', {}, el('h1', {}, u.nome),
       el('p', { class: 'suave' }, u.robo ? 'Indica 2 filmes e 2 séries por dia, um famoso e um pouco conhecido de cada.'
         : `Aqui desde ${new Date(u.criado_em).toLocaleDateString('pt-BR', { month: 'long', year: 'numeric' })}`)),
-    ...(botoes.length ? [el('div', { class: 'botoes' }, botoes)] : []));
+    ...(botoes.length ? [el('div', { class: 'botoes em-grade' }, botoes)] : []));
   carregarFeed(lista, { usuario: id }, () => vazio(
     souEu ? 'Você não tem indicação no ar' : 'Nenhuma indicação no ar',
     souEu ? 'Suas indicações aparecem aqui e ficam 2 dias.' : `Quando ${u.nome} indicar algo, aparece aqui.`,
@@ -533,13 +583,32 @@ async function telaDePerfil(id) {
 
 async function sair() {
   try {
-    await api('sair', 'POST');
-    eu = null;
-    inicio = null;
-    avisosNovos = 0;
+    const aparelho = await enderecoDoAparelho();
+    await api('sair', 'POST', { aparelho });
+    esquecerConta();
     history.replaceState(null, '', '#/');
     telaDeEntrada();
   } catch (e) { avisar(e.message); }
+}
+
+function apagarMinhaConta() {
+  const erro = el('p', { class: 'erro', role: 'alert', hidden: true });
+  const [pin, linhaPin] = campoDePin('pin-apagar', 'Seu PIN', 'current-password');
+  const apagar = el('button', { class: 'botao largo' }, 'Apagar minha conta');
+  abrirJanela('Apagar minha conta', el('form', { class: 'formulario', onsubmit: async (e) => {
+    e.preventDefault();
+    apagar.disabled = true;
+    try {
+      await api('minha-conta', 'DELETE', { pin: pin.value });
+      await fecharDialogo();
+      esquecerConta();
+      history.replaceState(null, '', '#/');
+      telaDeEntrada();
+      avisar('Conta apagada.');
+    } catch (f) { erro.textContent = f.message; erro.hidden = false; apagar.disabled = false; }
+  } },
+    el('p', {}, 'Suas indicações, comentários e a lista "Quero ver" são apagados na hora. Não dá para desfazer, e para voltar você precisa de outro convite.'),
+    linhaPin, erro, apagar), true);
 }
 
 function campoDePin(id, rotulo, completar) {
@@ -563,6 +632,160 @@ function trocarMeuPin() {
   } }, linhaAtual, linhaNovo, erro, salvar), true);
 }
 
+/* ---------- Quero ver ---------- */
+
+async function telaDaLista() {
+  const versao = versaoDaTela;
+  document.title = `Quero ver | ${NOME_DO_APP}`;
+  const lista = el('div', { class: 'lista' }, esqueleto());
+  moldura('lista', el('h1', { class: 'titulo-da-tela' }, 'Quero ver'),
+    el('p', { class: 'suave recuo' }, 'O que você guardar fica aqui, mesmo depois que a indicação sai do ar.'), lista);
+  const semNada = () => vazio('Sua lista está vazia', 'Toque em "Quero ver" em uma indicação para guardar o título aqui.',
+    el('button', { class: 'botao', type: 'button', onclick: irParaInicio }, 'Ver indicações'));
+  try {
+    const { itens } = await api('lista');
+    if (versao !== versaoDaTela) return;
+    if (!itens.length) return lista.replaceChildren(semNada());
+    lista.replaceChildren(...itens.map((i) => {
+      const tirar = async (mensagem) => {
+        await api('lista', 'DELETE', { tipo: i.tipo, tmdb_id: i.tmdb_id });
+        n.remove();
+        inicio = null;
+        if (!lista.children.length) lista.append(semNada());
+        if (mensagem) avisar(mensagem);
+      };
+      const n = el('div', { class: 'cartao guardado' },
+        el('div', { class: 'titulo' }, capaQueAmplia(i),
+          el('div', {}, el('h2', {}, i.titulo), ficha(i),
+            i.trailer && el('a', { class: 'link', href: `https://www.youtube.com/watch?v=${i.trailer}`, target: '_blank', rel: 'noopener' }, 'Ver trailer'))),
+        i.sinopse && el('p', { class: 'sinopse curta' }, i.sinopse),
+        el('div', { class: 'botoes' },
+          el('button', { class: 'botao leve', type: 'button', onclick: () => tirar('Tirado da lista.').catch((e) => avisar(e.message)) }, 'Tirar'),
+          el('button', { class: 'botao', type: 'button', onclick: () => escrever(i, fecharDialogo, () => tirar().catch(() => {})) }, 'Já vi, vou indicar')));
+      return n;
+    }));
+  } catch (e) {
+    if (versao === versaoDaTela) lista.replaceChildren(el('p', { class: 'cartao erro' }, e.message));
+  }
+}
+
+/* ---------- Regras e privacidade ---------- */
+
+function telaDeRegras() {
+  document.title = `Regras e privacidade | ${NOME_DO_APP}`;
+  const bloco = (titulo, ...itens) => el('div', { class: 'cartao texto' }, el('h2', {}, titulo), el('ul', {}, itens.map((i) => el('li', {}, i))));
+  const conteudo = [
+    el('h1', { class: 'titulo-da-tela' }, 'Regras e privacidade'),
+    bloco('Combinados',
+      'Trate bem os outros. Ofensa, ameaça e preconceito são apagados.',
+      'Vai contar o final? Avise antes que tem spoiler.',
+      'Não publique propaganda, links nem dados pessoais, seus ou de outros.',
+      'Viu algo errado? Toque em Denunciar. O administrador recebe e decide.',
+      'O administrador pode apagar publicações e remover contas.'),
+    bloco('O que o app guarda',
+      'Seu nome, o dia do último acesso e o convite que você usou.',
+      'Seu PIN, embaralhado. Ele não aparece para ninguém, nem para o administrador.',
+      `Suas indicações, comentários e curtidas, apagados depois de ${DIAS_NO_AR} dias.`,
+      'Sua lista "Quero ver", até você tirar.',
+      'Se você ligar as notificações, o endereço do seu aparelho, até você desligar.',
+      'Quando alguém tenta entrar, um código do aparelho ou da rede, por 1 dia, para impedir que adivinhem seu PIN.'),
+    bloco('Outros sites', 'As capas vêm do TMDB e os trailers, do YouTube. Esses sites sabem que alguém abriu a imagem ou o vídeo.'),
+    bloco('Apagar tudo', 'Em Perfil, toque em "Apagar minha conta". Tudo o que é seu some na hora.'),
+  ];
+  if (eu) return moldura('', conteudo);
+  app.replaceChildren(el('main', { class: 'sozinha' },
+    el('button', { class: 'voltar', type: 'button', onclick: () => irPara('#/') }, 'Voltar para a entrada'), conteudo));
+}
+
+/* ---------- Notificações ---------- */
+
+const aceitaNotificacao = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+const ehIphone = /iPhone|iPad/.test(navigator.userAgent);
+const naTelaInicial = matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+let trabalhador = null; // registro do sw.js
+
+let pedidoDeInstalar = null;
+addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); pedidoDeInstalar = e; });
+async function instalar() {
+  const pedido = pedidoDeInstalar;
+  pedidoDeInstalar = null;
+  await pedido.prompt();
+}
+
+async function assinaturaDoAparelho() {
+  if (!aceitaNotificacao || !trabalhador) return null;
+  return (await trabalhador).pushManager.getSubscription().catch(() => null);
+}
+async function enderecoDoAparelho() {
+  const a = await assinaturaDoAparelho().catch(() => null);
+  return a ? a.endpoint : undefined;
+}
+
+async function ligarNotificacao() {
+  if (await Notification.requestPermission() !== 'granted') {
+    throw new Error('As notificações estão bloqueadas. Libere nas configurações do navegador, em Notificações.');
+  }
+  const { chave } = await api('aparelho');
+  const registro = await trabalhador;
+  const bytes = Uint8Array.from(atob(chave.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+  const assinatura = await registro.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: bytes })
+    .catch(() => { throw new Error('Este celular não conseguiu ligar as notificações. Tente de novo mais tarde.'); });
+  await api('aparelho', 'POST', { endereco: assinatura.endpoint });
+}
+
+async function desligarNotificacao() {
+  const a = await assinaturaDoAparelho();
+  if (!a) return;
+  await api('aparelho', 'DELETE', { endereco: a.endpoint });
+  await a.unsubscribe();
+}
+
+// Quem saiu e entrou de novo no mesmo aparelho continua recebendo, na conta certa.
+async function religarNotificacao() {
+  const endereco = await enderecoDoAparelho();
+  if (endereco && Notification.permission === 'granted') api('aparelho', 'POST', { endereco }).catch(() => {});
+}
+
+function conviteDeNotificacao() {
+  const cartaoDoAviso = el('div', { class: 'cartao chamada', hidden: true });
+  if (ehIphone && !naTelaInicial) {
+    cartaoDoAviso.append(el('p', {}, el('strong', {}, 'Receba os avisos no iPhone. '),
+      'No Safari, toque em Compartilhar e em "Adicionar à Tela de Início". Abra por lá e volte aqui para ligar.'));
+    cartaoDoAviso.hidden = false;
+  } else if (aceitaNotificacao) {
+    const ligar = el('button', { class: 'botao', type: 'button', onclick: async () => {
+      ligar.disabled = true;
+      try {
+        await ligarNotificacao();
+        cartaoDoAviso.remove();
+        avisar('Pronto! Você vai receber os avisos no celular.');
+      } catch (e) { avisar(e.message); ligar.disabled = false; }
+    } }, 'Ligar');
+    cartaoDoAviso.append(el('p', {}, el('strong', {}, 'Saiba na hora. '), 'Receba no celular quando alguém responder ou curtir.'), ligar);
+    assinaturaDoAparelho().then((a) => { cartaoDoAviso.hidden = Boolean(a) || !trabalhador; });
+  }
+  return cartaoDoAviso;
+}
+
+function botaoDeNotificacao() {
+  if (!aceitaNotificacao || (ehIphone && !naTelaInicial)) return null;
+  const botao = el('button', { class: 'botao leve', type: 'button', onclick: async () => {
+    botao.disabled = true;
+    try {
+      if (ligada) await desligarNotificacao(); else await ligarNotificacao();
+      ligada = !ligada;
+      avisar(ligada ? 'Notificações ligadas.' : 'Notificações desligadas.');
+    } catch (e) { avisar(e.message); }
+    pintar();
+    botao.disabled = false;
+  } });
+  let ligada = false;
+  const pintar = () => { botao.textContent = ligada ? 'Desligar notificações' : 'Ligar notificações'; };
+  pintar();
+  assinaturaDoAparelho().then((a) => { ligada = Boolean(a); pintar(); });
+  return botao;
+}
+
 /* ---------- Painel do administrador ---------- */
 
 let abaDoPainel = 'convites';
@@ -570,9 +793,13 @@ let abaDoPainel = 'convites';
 function telaDoPainel() {
   document.title = `Painel | ${NOME_DO_APP}`;
   const numeros = el('div', { class: 'numeros' });
+  const espaco = el('p', { class: 'suave recuo' });
   const area = el('div', { class: 'lista' });
   const telas = {
+    denuncias: painelDeDenuncias,
     convites: painelDeConvites,
+    populares: painelDePopulares,
+    copia: painelDaCopia,
     pessoas: painelDePessoas,
     comentarios: painelDeComentarios,
     robo: painelDoRobo,
@@ -583,7 +810,8 @@ function telaDoPainel() {
     },
   };
   const mostrar = () => telas[abaDoPainel](area, atualizarNumeros);
-  const abas = el('div', { class: 'filtros' }, [['convites', 'Convites'], ['pessoas', 'Pessoas'], ['indicacoes', 'Indicações'], ['comentarios', 'Comentários'], ['robo', 'Robô']].map(([valor, nome]) =>
+  if (denuncias) abaDoPainel = 'denuncias';
+  const abas = el('div', { class: 'filtros' }, [['convites', 'Convites'], ['pessoas', 'Pessoas'], ['denuncias', 'Denúncias'], ['indicacoes', 'Indicações'], ['comentarios', 'Comentários'], ['populares', 'Populares'], ['robo', 'Robô'], ['copia', 'Cópia']].map(([valor, nome]) =>
     el('button', { type: 'button', 'aria-pressed': String(abaDoPainel === valor), onclick: (e) => {
       abaDoPainel = valor;
       for (const b of abas.children) b.setAttribute('aria-pressed', String(b === e.currentTarget));
@@ -595,14 +823,80 @@ function telaDoPainel() {
     try {
       const r = await api('painel');
       numeros.replaceChildren(...[
-        [r.pessoas, 'pessoas'], [r.indicacoes, 'indicações no ar'], [r.comentarios, 'comentários'], [r.vagas, 'convites livres'],
+        [r.pessoas, 'pessoas'], [r.hoje, 'usaram hoje'], [r.semana, 'nos últimos 7 dias'],
+        [r.indicacoes, 'indicações no ar'], [r.comentarios, 'comentários'], [r.vagas, 'convites livres'],
       ].map(([n, nome]) => el('div', {}, el('strong', {}, Number(n).toLocaleString('pt-BR')), el('span', {}, nome))));
+      espaco.textContent = `Espaço usado no Supabase: ${r.espaco_mb} MB. O plano gratuito tem 500 MB.`;
+      denuncias = r.denuncias;
+      pintarAvisos();
     } catch (e) { numeros.replaceChildren(el('p', { class: 'erro' }, e.message)); }
   }
 
-  moldura('painel', el('h1', { class: 'titulo-da-tela' }, 'Painel do administrador'), numeros, abas, area);
+  moldura('painel', el('h1', { class: 'titulo-da-tela' }, 'Painel do administrador'), numeros, espaco, abas, area);
   atualizarNumeros();
   mostrar();
+}
+
+async function painelDeDenuncias(area, atualizarNumeros) {
+  const versao = versaoDaTela;
+  area.replaceChildren(el('p', { class: 'cartao suave' }, 'Carregando denúncias…'));
+  const semNada = () => vazio('Nenhuma denúncia', 'Quando alguém denunciar uma publicação, ela aparece aqui para você decidir.', '');
+  try {
+    const { itens } = await api('denuncias');
+    if (versao !== versaoDaTela) return;
+    if (!itens.length) return area.replaceChildren(semNada());
+    area.replaceChildren(...itens.map((d) => {
+      const alvo = d.comentario_id ? { comentario_id: d.comentario_id } : { indicacao_id: d.indicacao_id };
+      const resolver = async (caminho, corpo, mensagem) => {
+        try {
+          await api(caminho, 'DELETE', corpo);
+          n.remove();
+          inicio = null;
+          if (!area.children.length) area.append(semNada());
+          atualizarNumeros();
+          avisar(mensagem);
+        } catch (e) { avisar(e.message); }
+      };
+      const n = el('div', { class: 'cartao formulario' },
+        el('div', { class: 'quem' }, avatar(d.pessoa, d.pessoa_id, '', d.robo),
+          el('div', {}, el('button', { class: 'nome', type: 'button', onclick: () => irParaPessoa(d.pessoa_id) }, d.pessoa),
+            el('small', {}, `${d.comentario_id ? 'comentário' : 'indicação'} em ${d.titulo}, ${d.total === 1 ? '1 pessoa denunciou' : `${d.total} pessoas denunciaram`}`))),
+        el('p', { class: 'fala' }, d.texto || '(indicação sem texto)'),
+        el('button', { class: 'link', type: 'button', onclick: () => irPara(`#/indicacao/${d.abrir}`) }, 'Ver a publicação'),
+        el('div', { class: 'botoes' },
+          el('button', { class: 'botao leve', type: 'button', onclick: () => resolver('denuncias', alvo, 'Denúncia arquivada.') }, 'Está tudo bem'),
+          el('button', { class: 'botao', type: 'button', onclick: () => resolver(d.comentario_id ? `comentarios/${d.comentario_id}` : `indicacoes/${d.indicacao_id}`, undefined, 'Publicação apagada.') }, 'Apagar')));
+      return n;
+    }));
+  } catch (e) {
+    if (versao === versaoDaTela) area.replaceChildren(el('p', { class: 'cartao erro' }, e.message));
+  }
+}
+
+async function painelDePopulares(area) {
+  const versao = versaoDaTela;
+  area.replaceChildren(el('p', { class: 'cartao suave' }, 'Carregando…'));
+  try {
+    const { itens } = await api('populares');
+    if (versao !== versaoDaTela) return;
+    area.replaceChildren(itens.length ? el('div', { class: 'cartao formulario' },
+      el('p', { class: 'suave' }, 'O que seus clientes mais indicaram e guardaram neste mês e no mês passado.'),
+      itens.map((i) => el('div', { class: 'resultado' }, capa(i, 154),
+        el('span', {}, el('strong', {}, i.titulo),
+          el('span', { class: 'suave' }, `${i.tipo === 'filme' ? 'Filme' : 'Série'}, ${i.indicacoes} ${i.indicacoes === 1 ? 'indicação' : 'indicações'}, ${i.quer_ver} em "Quero ver"`)))))
+      : vazio('Ainda sem dados', 'Quando os clientes indicarem e guardarem títulos, os preferidos aparecem aqui.', ''));
+  } catch (e) {
+    if (versao === versaoDaTela) area.replaceChildren(el('p', { class: 'cartao erro' }, e.message));
+  }
+}
+
+function painelDaCopia(area) {
+  area.replaceChildren(el('div', { class: 'cartao formulario' },
+    el('h2', {}, 'Cópia de segurança'),
+    el('p', {}, 'O Supabase gratuito não faz cópia sozinho. Baixe uma por semana, com as contas, os convites livres e as listas "Quero ver".'),
+    el('p', {}, el('strong', {}, 'O arquivo é secreto. '), 'Dá para descobrir os PINs a partir dele. Guarde só com você.'),
+    el('a', { class: 'botao largo', href: '/api/copia', download: true }, 'Baixar a cópia'),
+    el('p', { class: 'suave' }, 'Para recuperar: em um Supabase novo, rode o supabase.sql e depois cole este arquivo no SQL Editor.')));
 }
 
 async function painelDoRobo(area, atualizarNumeros) {
@@ -817,30 +1111,45 @@ function esqueleto() {
 
 /* ---------- Feed ---------- */
 
-async function carregarFeed(lista, filtros, quandoVazio, antes, aoApagar) {
+async function carregarFeed(lista, filtros, quandoVazio, antes, aoApagar, { previa, pronto } = {}) {
   // Cada recomeço da lista ganha um número; resposta de um recomeço antigo é descartada.
   if (!antes) {
     lista.vez = (lista.vez || 0) + 1;
-    lista.replaceChildren(esqueleto(), esqueleto());
+    lista.replaceChildren(...(previa ? previa.map((i) => cartao(i, aoApagar)) : [esqueleto(), esqueleto()]));
   }
   const vez = lista.vez;
+  const doInicio = !antes && !Object.keys(filtros).length && inicio && inicio.casca.contains(lista);
+  const copiaDaPrevia = previa && JSON.stringify(previa);
   try {
     const consulta = new URLSearchParams(antes ? { ...filtros, antes } : filtros);
-    const { itens, tem_mais, avisos } = await api(`feed?${consulta}`);
+    let { itens, tem_mais, avisos, denuncias: novasDenuncias, usuario } = pronto || await api(`feed?${consulta}`);
     if (vez !== lista.vez) return;
     if (!antes) {
-      lista.replaceChildren();
+      if (usuario) eu = usuario;
       avisosNovos = avisos;
+      denuncias = novasDenuncias || 0;
       pintarAvisos();
-      if (itens.length) ultimaIndicacao = Math.max(ultimaIndicacao, itens[0].id);
-      if (!itens.length) return lista.append(quandoVazio());
+      if (doInicio) guardarFeed(itens);
+      const mudou = copiaDaPrevia !== JSON.stringify(itens);
+      const ocupado = scrollY > 250 || abertas.length || lista.querySelector('.comentarios:not([hidden]), .tocando');
+      if (previa && mudou && ocupado) {
+        // A pessoa já está lendo: não troca o que está na tela, só oferece as novas.
+        mostrarNovas('Ver indicações novas');
+        itens = previa;
+        tem_mais = true;
+      } else if (!previa || mudou) {
+        lista.replaceChildren(...itens.map((i) => cartao(i, aoApagar)));
+        if (itens.length) ultimaIndicacao = Math.max(ultimaIndicacao, itens[0].ordem);
+        if (!itens.length) return lista.append(quandoVazio());
+      }
+    } else {
+      lista.append(...itens.map((i) => cartao(i, aoApagar)));
     }
-    lista.append(...itens.map((i) => cartao(i, aoApagar)));
-    if (tem_mais) {
+    if (tem_mais && itens.length) {
       const mais = el('button', { class: 'botao leve largo', type: 'button', onclick: async () => {
         mais.disabled = true;
         olheiro.disconnect();
-        await carregarFeed(lista, filtros, quandoVazio, itens.at(-1).id, aoApagar);
+        await carregarFeed(lista, filtros, quandoVazio, itens.at(-1).ordem, aoApagar);
         mais.remove();
       } }, 'Ver mais indicações');
       // Carrega sozinho quando a pessoa chega perto do fim.
@@ -849,11 +1158,72 @@ async function carregarFeed(lista, filtros, quandoVazio, antes, aoApagar) {
       lista.append(mais);
     }
   } catch (e) {
-    if (vez !== lista.vez) return;
+    if (vez !== lista.vez || !eu) return;
+    if (previa) return avisar('Sem conexão. Estas são as indicações da sua última visita.');
     const falha = el('div', { class: 'cartao vazio' }, el('p', { role: 'alert' }, e.message),
       el('button', { class: 'botao', type: 'button', onclick: () => { falha.remove(); carregarFeed(lista, filtros, quandoVazio, antes, aoApagar); } }, 'Tentar de novo'));
     if (antes) lista.append(falha); else lista.replaceChildren(falha);
   }
+}
+
+function mostrarNovas(texto) {
+  const botao = inicio && inicio.casca.querySelector('.novas');
+  if (!botao) return;
+  botao.textContent = texto;
+  botao.hidden = false;
+}
+
+// Guarda ou tira o título da lista "Quero ver".
+function botaoQueroVer(item, corpo) {
+  const rotulo = el('span', {});
+  const botao = el('button', { class: 'quero-ver', type: 'button', onclick: async () => {
+    botao.disabled = true;
+    item.na_lista = !item.na_lista;
+    pintar();
+    try {
+      if (item.na_lista) await api('lista', 'POST', corpo);
+      else await api('lista', 'DELETE', { tipo: item.tipo, tmdb_id: item.tmdb_id });
+      if (item.na_lista) avisar('Guardado em "Quero ver".');
+    } catch (e) {
+      item.na_lista = !item.na_lista;
+      avisar(e.message);
+    }
+    pintar();
+    botao.disabled = false;
+  } }, icone('marcador'), rotulo);
+  function pintar() {
+    botao.classList.toggle('guardou', Boolean(item.na_lista));
+    botao.setAttribute('aria-pressed', String(Boolean(item.na_lista)));
+    rotulo.textContent = item.na_lista ? 'Na lista' : 'Quero ver';
+  }
+  pintar();
+  return botao;
+}
+
+function denunciar(corpo, nome) {
+  confirmar('Denunciar?', `O administrador vai ver o que ${nome} publicou e decidir. ${nome} não fica sabendo quem denunciou.`, 'Denunciar', async () => {
+    await api('denuncias', 'POST', corpo);
+    return () => avisar('Denúncia enviada. Obrigado por avisar.');
+  });
+}
+
+// As outras pessoas que indicaram o mesmo título.
+function outrasIndicacoes(item, refazer) {
+  const linhas = item.outros.map((o) => el('div', { class: 'outro' }, avatar(o.nome, o.usuario_id, 'pequeno', o.robo),
+    el('div', {}, el('button', { class: 'nome', type: 'button', onclick: () => irParaPessoa(o.usuario_id) }, o.nome),
+      el('p', {}, o.texto || 'também indicou')),
+    o.usuario_id === eu.id || eu.admin
+      ? el('button', { class: 'icone', type: 'button', 'aria-label': `Apagar indicação de ${o.nome}`, onclick: () =>
+        confirmar('Apagar indicação?', `A indicação de ${o.nome} sai desta publicação.`, 'Apagar', async () => {
+          await api(`indicacoes/${o.id}`, 'DELETE');
+          item.outros = item.outros.filter((x) => x !== o);
+          return () => { refazer(); avisar('Indicação apagada.'); };
+        }) }, icone('lixo'))
+      : !o.robo && el('button', { class: 'icone', type: 'button', 'aria-label': `Denunciar indicação de ${o.nome}`, onclick: () => denunciar({ indicacao_id: o.id }, o.nome) }, icone('bandeira'))));
+  const resto = linhas.slice(2);
+  const mais = resto.length > 0 && el('button', { class: 'ver-mais', type: 'button', onclick: () => mais.replaceWith(...resto) },
+    `Ver mais ${resto.length} ${resto.length === 1 ? 'pessoa' : 'pessoas'}`);
+  return el('div', { class: 'outros' }, linhas.slice(0, 2), mais);
 }
 
 // O coração reage na hora e volta atrás se o servidor recusar.
@@ -885,6 +1255,7 @@ function botaoCurtir(item, caminho, rotulo) {
 }
 
 function cartao(item, aoApagar, aberta = false) {
+  item.outros = item.outros || [];
   const podeApagar = item.usuario_id === eu.id || eu.admin;
   const raiz = el('article', { class: 'cartao indicacao' });
 
@@ -912,20 +1283,29 @@ function cartao(item, aoApagar, aberta = false) {
       avatar(item.usuario_nome, item.usuario_id, '', item.robo),
       el('div', {},
         el('button', { class: 'nome', type: 'button', onclick: () => irParaPessoa(item.usuario_id) }, item.usuario_nome),
-        el('small', {}, `indicou ${item.tipo === 'filme' ? 'um filme' : 'uma série'} ${haQuanto(item.criado_em)}`)),
+        el('small', {}, item.outros.length
+          ? `e mais ${item.outros.length} ${item.outros.length === 1 ? 'pessoa indicaram' : 'pessoas indicaram'} ${item.tipo === 'filme' ? 'este filme' : 'esta série'}`
+          : `indicou ${item.tipo === 'filme' ? 'um filme' : 'uma série'} ${haQuanto(item.criado_em)}`)),
+      !podeApagar && !item.robo && el('button', { class: 'icone', type: 'button', 'aria-label': `Denunciar indicação de ${item.titulo}`, onclick: () => denunciar({ indicacao_id: item.id }, item.usuario_nome) }, icone('bandeira')),
       podeApagar && el('button', { class: 'icone', type: 'button', 'aria-label': `Apagar indicação de ${item.titulo}`, onclick: () =>
-        confirmar('Apagar indicação?', `"${item.titulo}" sai do feed, junto com as curtidas e os comentários.`, 'Apagar', async () => {
+        confirmar('Apagar indicação?', item.outros.length
+          ? `A indicação de ${item.usuario_nome} sai. A publicação continua com as outras pessoas que indicaram.`
+          : `"${item.titulo}" sai do feed, junto com as curtidas e os comentários.`, 'Apagar', async () => {
           await api(`indicacoes/${item.id}`, 'DELETE');
-          raiz.remove();
+          const [proxima] = item.outros;
+          const nova = proxima && await api(`indicacoes/${proxima.id}`).catch(() => null);
+          if (nova) raiz.replaceWith(cartao(nova.item, aoApagar)); else raiz.remove();
           if (location.hash.length > 2) inicio = null;
           return () => { if (aoApagar) aoApagar(); avisar('Indicação apagada.'); };
         }) }, icone('lixo'))),
     item.texto && el('p', { class: 'fala' }, item.texto),
+    item.outros.length > 0 && outrasIndicacoes(item, () => raiz.replaceWith(cartao(item, aoApagar))),
     imagem,
     el('div', { class: `titulo ${imagem ? 'sobre' : ''}` }, capaQueAmplia(item),
       el('div', {}, el('h2', {}, item.titulo), ficha(item))),
     el('div', {}, sinopse, verMais),
-    el('div', { class: 'acoes' }, botaoCurtir(item, `indicacoes/${item.id}/curtir`, 'Curtir'), comentar),
+    el('div', { class: 'acoes' }, botaoCurtir(item, `indicacoes/${item.id}/curtir`, 'Curtir'), comentar,
+      botaoQueroVer(item, { indicacao_id: item.id })),
     el('div', { class: 'tempo' }, el('span', { class: 'barra' }, el('span', { style: `width:${Math.max(2, Math.min(100, restante * 100))}%` })), saiEm(item.criado_em)),
     area,
   ].filter(Boolean));
@@ -989,6 +1369,7 @@ async function abrirComentarios(area, item, contar) {
         el('div', { class: 'rodape' }, el('span', {}, haQuanto(c.criado_em)),
           botaoCurtir(c, `comentarios/${c.id}/curtir`, 'Curtir'),
           el('button', { type: 'button', onclick: () => responder(c) }, 'Responder'),
+          c.usuario_id !== eu.id && !eu.admin && el('button', { type: 'button', onclick: () => denunciar({ comentario_id: c.id }, c.usuario_nome) }, 'Denunciar'),
           (c.usuario_id === eu.id || eu.admin) && el('button', { type: 'button', onclick: () =>
             confirmar('Apagar comentário?', `"${c.texto}"${c.resposta_a ? '' : ' As respostas dele também são apagadas.'}`, 'Apagar', async () => {
               await api(`comentarios/${c.id}`, 'DELETE');
@@ -1067,6 +1448,12 @@ const PAISES = [
 // Fica guardado enquanto o app está aberto, para a pessoa voltar de onde parou.
 const gerador = { filtros: { tipo: 'filme', genero: '', epoca: '', pais: '', nota: '' }, fila: [], vistos: new Set(), atual: null };
 
+function botaoGuardar(i) {
+  const b = botaoQueroVer(i, { tipo: i.tipo, tmdb_id: i.tmdb_id });
+  b.classList.add('botao', 'leve');
+  return b;
+}
+
 function abrirGerador() {
   const f = gerador.filtros;
   const resultado = el('div', { class: 'sugestao', 'aria-live': 'polite' });
@@ -1116,7 +1503,8 @@ function abrirGerador() {
         el('div', { class: 'titulo', style: 'margin:0' }, capaQueAmplia(i),
           el('div', {}, el('h2', {}, i.titulo), ficha(i),
             el('p', { class: 'sinopse curta' }, i.sinopse || 'Sinopse não disponível em português.'))),
-        el('button', { class: 'botao largo', type: 'button', onclick: () => escrever(i, abrirGerador) }, 'Indicar este título'));
+        el('div', { class: 'botoes' }, botaoGuardar(i),
+          el('button', { class: 'botao', type: 'button', onclick: () => escrever(i, abrirGerador) }, 'Indicar este título')));
     }
   }
 
@@ -1160,18 +1548,19 @@ function abrirGerador() {
   mostrar();
 }
 
-function escrever(item, voltar = abrirBusca) {
+function escrever(item, voltar = abrirBusca, aoPublicar) {
   const erro = el('p', { class: 'erro', role: 'alert', hidden: true });
   const texto = el('textarea', { id: 'texto', maxlength: 500, placeholder: 'Ex.: o final me pegou de surpresa!' });
   const publicar = el('button', { class: 'botao', type: 'button', onclick: async () => {
     publicar.disabled = true;
     erro.hidden = true;
     try {
-      await api('indicacoes', 'POST', { tipo: item.tipo, tmdb_id: item.tmdb_id, texto: texto.value });
+      const r = await api('indicacoes', 'POST', { tipo: item.tipo, tmdb_id: item.tmdb_id, texto: texto.value });
+      if (aoPublicar) await aoPublicar();
       await fecharDialogo();
       filtro = '';
       irParaInicio();
-      avisar('Indicação publicada!');
+      avisar(r.juntou ? `Publicada! ${r.item.usuario_nome} já tinha indicado, então vocês ficaram juntos.` : 'Indicação publicada!');
     } catch (e) {
       erro.textContent = e.message;
       erro.hidden = false;
@@ -1185,7 +1574,7 @@ function escrever(item, voltar = abrirBusca) {
         el('p', { class: 'sinopse curta' }, item.sinopse || 'Sinopse não disponível em português.'))),
     el('div', { class: 'campo' }, el('label', { for: 'texto' }, 'Por que vale a pena?'), texto, el('small', {}, `Se preferir, pode deixar em branco. A indicação fica ${DIAS_NO_AR} dias no ar e depois some sozinha.`)),
     erro,
-    el('div', { class: 'botoes' }, el('button', { class: 'botao leve', type: 'button', onclick: voltar }, 'Trocar título'), publicar),
+    el('div', { class: 'botoes' }, el('button', { class: 'botao leve', type: 'button', onclick: voltar }, voltar === fecharDialogo ? 'Cancelar' : 'Trocar título'), publicar),
   ]);
 }
 
@@ -1202,29 +1591,53 @@ async function perguntarNovidades() {
     avisosNovos = r.avisos;
     if (location.hash === '#/avisos') avisosNovos = 0;
     pintarAvisos();
-    const botao = inicio && inicio.casca.querySelector('.novas');
-    if (botao && r.novas) {
-      botao.textContent = r.novas === 1 ? 'Ver 1 indicação nova' : `Ver ${r.novas} indicações novas`;
-      botao.hidden = false;
-    }
+    denuncias = r.denuncias || 0;
+    pintarAvisos();
+    if (r.novas && ultimaIndicacao) mostrarNovas(r.novas === 1 ? 'Ver 1 indicação nova' : `Ver ${r.novas} indicações novas`);
   } catch { /* tenta de novo na próxima */ }
 }
 setTimeout(perguntarNovidades, 20e3);
-setInterval(perguntarNovidades, 3 * 60e3);
+setInterval(perguntarNovidades, 5 * 60e3);
 document.addEventListener('visibilitychange', perguntarNovidades);
 
 /* ---------- Início ---------- */
 
+// Abre com o que está no celular e busca as novidades em seguida, tudo em um pedido só.
 async function iniciar() {
+  const noFeed = !/^#\/\w/.test(location.hash);
+  const guardado = noFeed && feedGuardado();
+  if (guardado) {
+    eu = guardado.usuario;
+    ultimaIndicacao = guardado.itens[0].ordem;
+    versaoDaTela++;
+    return telaInicial({ previa: guardado.itens });
+  }
   try {
+    if (noFeed) {
+      const pronto = await api('feed').catch((e) => { if (e.status !== 401) throw e; });
+      if (pronto) {
+        eu = pronto.usuario;
+        versaoDaTela++;
+        return telaInicial({ pronto });
+      }
+    }
     const r = await api('eu');
     eu = r.usuario;
     primeiroAcesso = Boolean(r.primeiro_acesso);
     navegar();
   } catch (e) {
-    app.replaceChildren(el('main', {}, el('div', { class: 'cartao vazio' },
+    app.replaceChildren(el('main', { class: 'sozinha' }, el('div', { class: 'cartao vazio' },
       el('h2', {}, 'Não deu para abrir'), el('p', { role: 'alert' }, e.message),
       el('button', { class: 'botao', type: 'button', onclick: iniciar }, 'Tentar de novo'))));
   }
 }
 iniciar();
+
+if ('serviceWorker' in navigator) {
+  trabalhador = navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready);
+  trabalhador.catch(() => { trabalhador = null; });
+  // Tocou na notificação com o app já aberto.
+  navigator.serviceWorker.addEventListener('message', (e) => {
+    if (eu && e.data && e.data.abrir) { inicio = null; fecharTudo(); irPara(e.data.abrir.slice(1)); }
+  });
+}
